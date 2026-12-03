@@ -2,6 +2,12 @@
 # wheel + sdist to the workspace-root `dist/`, then sr resolves each
 # member's artifacts by filename and runs `uv publish <files>`. Wheels
 # need the bumped version embedded, so `sr prepare` runs before `uv build`.
+#
+# PyPI trusted publishing: `uv publish` trades the job's GitHub OIDC token
+# for a short-lived upload token, so no `UV_PUBLISH_TOKEN` is stored. A new
+# project starts as a pending publisher on pypi.org. PyPI does not accept a
+# reusable workflow from another repo as the publisher, so keep this job in
+# the repo's own release.yml. See README.md in this folder.
 
 name: Release
 on:
@@ -11,8 +17,10 @@ on:
 jobs:
   release:
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -28,5 +36,3 @@ jobs:
       - run: uv build --all
 
       - uses: urmzd/sr@v9
-        env:
-          UV_PUBLISH_TOKEN: ${{ secrets.PYPI_TOKEN }}

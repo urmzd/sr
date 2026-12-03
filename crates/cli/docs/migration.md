@@ -168,9 +168,11 @@ Previously sr uploaded `sr-manifest.json` to every release as a completion marke
 # examples/ci/cargo-single.yml, npm.yml, docker.yml
 - uses: actions/checkout@v4
   with: { fetch-depth: 0 }
+- uses: rust-lang/crates-io-auth-action@v1   # needs `id-token: write`
+  id: crates-io
 - uses: urmzd/sr@v8    # plan → bump → commit → tag → push → publish
   env:
-    CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    CARGO_REGISTRY_TOKEN: ${{ steps.crates-io.outputs.token }}
 ```
 
 See [`cargo-single.yml`](../../../examples/ci/cargo-single.yml), [`npm.yml`](../../../examples/ci/npm.yml), [`docker.yml`](../../../examples/ci/docker.yml).
@@ -189,9 +191,10 @@ See [`cargo-single.yml`](../../../examples/ci/cargo-single.yml), [`npm.yml`](../
 - run: uv build --all       # wheels now embed the new version
 
 - uses: urmzd/sr@v8          # sees pre-bumped manifests → skips bump → publishes
-  env:
-    UV_PUBLISH_TOKEN: ${{ secrets.PYPI_TOKEN }}
+                             # uv publish uses PyPI trusted publishing (`id-token: write`)
 ```
+
+Registry auth uses trusted publishing, not stored tokens. See [Registry auth](../../../examples/ci/README.md#registry-auth-trusted-publishing).
 
 See [`uv-workspace.yml`](../../../examples/ci/uv-workspace.yml), [`pnpm-workspace.yml`](../../../examples/ci/pnpm-workspace.yml).
 

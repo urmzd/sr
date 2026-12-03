@@ -1,5 +1,10 @@
 # Single npm package release. `npm publish` packs from `package.json`
 # in-place so no separate build step is needed.
+#
+# npm trusted publishing: npm 11.5.1 or later (Node 24) trades the job's
+# GitHub OIDC token for a short-lived publish token. Do not set `registry-url`
+# or `NODE_AUTH_TOKEN`: npm can use a token there instead of OIDC.
+# See README.md in this folder.
 
 name: Release
 on:
@@ -9,8 +14,10 @@ on:
 jobs:
   release:
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -18,9 +25,6 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
-          registry-url: "https://registry.npmjs.org/"
+          node-version: "24"
 
       - uses: urmzd/sr@v9
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

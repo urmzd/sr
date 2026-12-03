@@ -14,6 +14,29 @@ Pair them with the matching `sr.yaml` from the parent `examples/` directory.
 | [`uv-workspace.yml`](uv-workspace.yml) | `uv-workspace.yaml` | Python: `prepare` runs, then `uv build --all`, then `release`. |
 | [`docker.yml`](docker.yml) | `docker.yaml` | Docker image release. |
 
+## Registry auth: trusted publishing
+
+The examples store no registry token. The job that runs `sr release` asks GitHub for an OIDC token, and the registry trades it for a short-lived upload token. That job needs two things:
+
+```yaml
+release:
+  environment: release      # limit it to the default branch in the repo settings
+  permissions:
+    contents: write
+    id-token: write
+```
+
+| Registry | What does the OIDC exchange | First publish of a new name |
+|---|---|---|
+| crates.io | `rust-lang/crates-io-auth-action`, passed to sr as `CARGO_REGISTRY_TOKEN` | Needs a token once. Add the trusted publisher after the crate exists. |
+| PyPI | `uv publish` (sr calls it) | No token. Add a pending publisher on pypi.org first. |
+| npm | `npm publish` 11.5.1 or later, or `pnpm publish` 11 | Needs a logged-in publish once. Then run `npm trust github`. |
+| GHCR | `docker/login-action` with `GITHUB_TOKEN` and `packages: write` | Nothing to do. |
+
+On each registry, bind the publisher to the same three values: the repo, the workflow file `release.yml`, and the environment `release`. A run from another branch, workflow or environment then gets no upload token.
+
+Remove `NODE_AUTH_TOKEN`, `UV_PUBLISH_TOKEN` and any stored registry token from the job. npm and uv can use a stored token instead of OIDC.
+
 ## The three-verb model
 
 Every workflow uses some combination of:
