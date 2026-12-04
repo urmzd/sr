@@ -3,7 +3,7 @@ use serde::Serialize;
 
 use crate::changelog::{ChangelogEntry, ChangelogFormatter};
 use crate::commit::{CommitParser, ConventionalCommit, DefaultCommitClassifier};
-use crate::config::Config;
+use crate::config::{Config, PublishConfig};
 use crate::error::ReleaseError;
 use crate::git::GitRepository;
 use crate::stages::{StageContext, default_pipeline};
@@ -74,13 +74,13 @@ pub trait ReleaseStrategy: Send + Sync {
     /// `plan` reports `NoCommits` once a version is tagged, so a release
     /// that died after tagging (release object, asset upload, or publish
     /// failed) would otherwise never be picked up again. When the base
-    /// commit is the latest tag's commit, this reads the actual state of
-    /// that release and runs the outstanding stages for the tagged version.
+    /// is the latest tag's commit or the parent of its generated release
+    /// commit, this runs the outstanding stages from the tagged checkout.
     /// No new commit or tag is created.
     ///
     /// Returns the tagged release's plan when something was outstanding
     /// (and, unless `dry_run`, has now been done). Returns `None` when the
-    /// base commit is not the latest tag, or that release is already
+    /// base commit does not match the latest tag, or that release is already
     /// complete as far as sr can observe.
     fn resume(&self, dry_run: bool) -> Result<Option<ReleasePlan>, ReleaseError>;
 }
@@ -253,17 +253,14 @@ where
         Ok(())
     }
 
-    /// Rebuild the plan of the release already tagged at the base commit.
+    /// Rebuild the plan of the release tagged at or directly after the base.
     ///
-    /// `None` unless the base commit is exactly the commit of the tag `plan`
-    /// measures from: the tree being published must be the tagged tree, so a
-    /// checkout that sits before or after the tag is never resumed.
-    fn tagged_plan(&self) -> Result<Option<ReleasePlan>, ReleaseError> {
-        let base_sha = match &self.base_ref {
-            Some(r) => self.git.resolve_ref(r)?,
-            None => self.git.head_sha()?,
-        };
-
+    /// `None` unless the tag `plan` measures from is the base commit, or
+    /// sr's release commit made directly on it: a CI re-run checks out the
+    /// commit the release run started from, one below the tag. The plan's
+    /// `base_sha` is always the tagged commit, because the tree being
+    /// published must be the tagged tree; `resume` moves the checkout there.
+    fn tagged_plan(&self, base_sha: &str) -> Result<Option<ReleasePlan>, ReleaseError> {
         // Same reference tag as `plan`: latest stable for a stable release,
         // latest of any kind for a pre-release.
         let all_tags = self.git.all_tags(&self.config.git.tag_prefix)?;
@@ -280,7 +277,13 @@ where
             return Ok(None);
         };
         let tag = &all_tags[idx];
-        if tag.sha != base_sha {
+        if tag.sha != base_sha
+            && !self.git.is_direct_child_with_message(
+                &tag.sha,
+                base_sha,
+                &release_commit_message(&tag.name),
+            )?
+        {
             return Ok(None);
         }
 
@@ -337,7 +340,7 @@ where
             tag_name: tag.name.clone(),
             floating_tag_name,
             prerelease: is_prerelease,
-            base_sha,
+            base_sha: tag.sha.clone(),
             packages,
         }))
     }
@@ -674,10 +677,20 @@ where
     }
 
     fn resume(&self, dry_run: bool) -> Result<Option<ReleasePlan>, ReleaseError> {
-        let Some(plan) = self.tagged_plan()? else {
+        let head = self.git.head_sha()?;
+        let base_sha = match &self.base_ref {
+            Some(r) => self.git.resolve_ref(r)?,
+            None => head.clone(),
+        };
+        let Some(plan) = self.tagged_plan(&base_sha)? else {
             return Ok(None);
         };
-        self.ensure_at_base(&plan)?;
+        if head != base_sha {
+            return Err(ReleaseError::BaseRefMoved {
+                expected: base_sha,
+                actual: head,
+            });
+        }
         let version_str = plan.next_version.to_string();
         let changelog_body = self.format_changelog(&plan)?;
         let release_name = self.release_name(&plan);
@@ -712,16 +725,66 @@ where
         } else {
             crate::stages::upload::missing_from_release(&ctx)?
         };
-        let unpublished: Vec<&str> = self
-            .config
-            .packages
-            .iter()
-            .filter(|p| crate::publish::publish_needed(p, &version_str, &plan.tag_name, &env_refs))
-            .map(|p| p.path.as_str())
-            .collect();
+        let mut unpublished = Vec::new();
+        if !release_missing && assets_missing.is_empty() {
+            if head == plan.base_sha {
+                unpublished.extend(self.config.packages.iter().filter(|package| {
+                    crate::publish::publish_needed(package, &version_str, &plan.tag_name, &env_refs)
+                }));
+            } else if self.config.packages.iter().any(|package| {
+                !matches!(
+                    package.publish,
+                    None | Some(PublishConfig::Go | PublishConfig::Custom { check: None, .. })
+                )
+            }) {
+                // A publisher may read manifests or scripts to determine
+                // registry state. Probe the tagged files without moving HEAD.
+                self.git
+                    .with_detached_checkout(&plan.base_sha, &mut |directory| {
+                        unpublished.extend(self.config.packages.iter().filter(|package| {
+                            crate::publish::publish_needed_in(
+                                directory,
+                                package,
+                                &version_str,
+                                &plan.tag_name,
+                                &env_refs,
+                            )
+                        }));
+                    })?;
+            }
+        }
 
         if !release_missing && assets_missing.is_empty() && unpublished.is_empty() {
             return Ok(None);
+        }
+
+        if head != plan.base_sha {
+            if dry_run {
+                eprintln!(
+                    "[dry-run] Would move the checkout from {} to {}, the release commit of {}",
+                    short_sha(&head),
+                    short_sha(&plan.base_sha),
+                    plan.tag_name
+                );
+            } else {
+                let changelog = self
+                    .config
+                    .changelog
+                    .file
+                    .as_deref()
+                    .map(|path| (path, version_str.as_str()));
+                self.git
+                    .fast_forward_to(&base_sha, &plan.base_sha, changelog)?;
+                eprintln!(
+                    "Moved the checkout from {} to {}, the release commit of {}",
+                    short_sha(&head),
+                    short_sha(&plan.base_sha),
+                    plan.tag_name
+                );
+            }
+        }
+        if !dry_run {
+            self.ensure_at_base(&plan)?;
         }
 
         let mut outstanding: Vec<String> = Vec::new();
@@ -732,7 +795,11 @@ where
             outstanding.push(format!("{} asset(s)", assets_missing.len()));
         }
         if !unpublished.is_empty() {
-            outstanding.push(format!("publish ({})", unpublished.join(", ")));
+            let packages = unpublished
+                .iter()
+                .map(|package| package.path.as_str())
+                .collect::<Vec<_>>();
+            outstanding.push(format!("publish ({})", packages.join(", ")));
         }
         eprintln!(
             "{} is tagged at this commit but incomplete: missing {}. Resuming.",
@@ -766,6 +833,15 @@ where
         }
         Ok(Some(plan))
     }
+}
+
+pub(crate) fn release_commit_message(tag: &str) -> String {
+    format!("chore(release): {tag} [skip ci]")
+}
+
+/// The first 7 characters of a commit SHA, for messages.
+fn short_sha(sha: &str) -> &str {
+    &sha[..sha.len().min(7)]
 }
 
 /// Build release env vars as owned strings.
@@ -868,6 +944,11 @@ mod tests {
         between_calls: Mutex<Vec<(Option<String>, String)>>,
         /// When true, push() reports a non-fast-forward rejection.
         reject_push: bool,
+        /// Targets passed to fast_forward_to.
+        fast_forwards: Mutex<Vec<String>>,
+        /// Exact answers for specific (from, to) ranges; any other range
+        /// returns `commits`.
+        ranges: Vec<(Option<String>, String, Vec<Commit>)>,
     }
 
     impl FakeGit {
@@ -890,6 +971,8 @@ mod tests {
                 force_pushed_tags: Mutex::new(Vec::new()),
                 between_calls: Mutex::new(Vec::new()),
                 reject_push: false,
+                fast_forwards: Mutex::new(Vec::new()),
+                ranges: Vec::new(),
             }
         }
 
@@ -975,6 +1058,13 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((from.map(|s| s.to_string()), to.to_string()));
+            if let Some((_, _, commits)) = self
+                .ranges
+                .iter()
+                .find(|(f, t, _)| f.as_deref() == from && t == to)
+            {
+                return Ok(commits.clone());
+            }
             Ok(self.commits.clone())
         }
 
@@ -1000,6 +1090,30 @@ mod tests {
 
         fn head_sha(&self) -> Result<String, ReleaseError> {
             Ok(self.head.lock().unwrap().clone())
+        }
+
+        fn is_direct_child_with_message(
+            &self,
+            sha: &str,
+            parent: &str,
+            message: &str,
+        ) -> Result<bool, ReleaseError> {
+            Ok(self.ranges.iter().any(|(from, to, commits)| {
+                from.as_deref() == Some(parent)
+                    && to == sha
+                    && matches!(commits.as_slice(), [commit] if commit.sha == sha && commit.message == message)
+            }))
+        }
+
+        fn fast_forward_to(
+            &self,
+            _base_sha: &str,
+            sha: &str,
+            _changelog: Option<(&str, &str)>,
+        ) -> Result<(), ReleaseError> {
+            self.fast_forwards.lock().unwrap().push(sha.to_string());
+            self.set_head(sha);
+            Ok(())
         }
 
         fn resolve_ref(&self, ref_name: &str) -> Result<String, ReleaseError> {
@@ -1457,6 +1571,44 @@ mod tests {
         assert_eq!(created.len(), 1);
         assert_eq!(created[0].0, "v0.1.0");
         assert_eq!(created[0].1, s.git.commit_sha);
+    }
+
+    #[test]
+    fn execute_keeps_the_prepared_changelog_with_a_custom_template() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("CHANGELOG.md");
+        let mut config = test_config();
+        config.changelog.file = Some(path.to_str().unwrap().into());
+        let mut s = make_strategy(vec![], vec![raw_commit("feat: example")], config);
+        s.formatter = DefaultChangelogFormatter::new(
+            Some("First custom entry".into()),
+            default_changelog_groups(),
+        );
+        let plan = s.plan().unwrap();
+        s.prepare(&plan, false).unwrap();
+        let prepared = std::fs::read(&path).unwrap();
+
+        // Prepare and release can render different entries for the same
+        // version if the template uses the date or repository URL.
+        s.formatter = DefaultChangelogFormatter::new(
+            Some("Different custom entry".into()),
+            default_changelog_groups(),
+        );
+        s.execute(&plan, false).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), prepared);
+    }
+
+    #[test]
+    fn execute_keeps_a_legacy_prepared_changelog() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("CHANGELOG.md");
+        let prepared = "# Changelog\n\n## 0.1.0 (2025-01-01)\n\n### Features\n\n- Example\n";
+        std::fs::write(&path, prepared).unwrap();
+        let mut config = test_config();
+        config.changelog.file = Some(path.to_str().unwrap().into());
+        let s = make_strategy(vec![], vec![raw_commit("feat: example")], config);
+        s.execute(&s.plan().unwrap(), false).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), prepared);
     }
 
     #[test]
@@ -2245,6 +2397,164 @@ mod tests {
             cwd: Some(dir.to_str().unwrap().into()),
         });
         config
+    }
+
+    /// A CI re-run: the checkout is the commit the release run started
+    /// from ("b"), and `v1.3.0` sits on the release commit above it ("c").
+    fn rerun_strategy(release_commit_message: &str) -> TestStrategy {
+        let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let mut s = make_strategy(
+            vec![tag_at("1.2.3", "a"), tag_at("1.3.0", "c")],
+            vec![],
+            test_config(),
+        );
+        // As git answers: the base is below the tag, so nothing is new;
+        // base..tag is the one commit on top; a..tag is the released work.
+        s.git.ranges = vec![
+            (Some(c.clone()), b.clone(), vec![]),
+            (
+                Some(b.clone()),
+                c.clone(),
+                vec![Commit {
+                    sha: c.clone(),
+                    message: release_commit_message.into(),
+                }],
+            ),
+            (
+                Some(a),
+                c,
+                vec![Commit {
+                    sha: b.clone(),
+                    message: "feat: the released work".into(),
+                }],
+            ),
+        ];
+        s.base_ref = Some(b.clone());
+        s.git.set_head(&b);
+        assert!(matches!(
+            s.plan().unwrap_err(),
+            ReleaseError::NoCommits { .. }
+        ));
+        s
+    }
+
+    #[test]
+    fn resume_finishes_a_release_from_the_commit_below_its_release_commit() {
+        let s = rerun_strategy("chore(release): v1.3.0 [skip ci]");
+        let plan = s.resume(false).unwrap().expect("release object is missing");
+
+        assert_eq!(plan.tag_name, "v1.3.0");
+        // The tagged tree is what gets published: the checkout moved up.
+        assert_eq!(plan.base_sha, "c".repeat(40));
+        assert_eq!(*s.git.fast_forwards.lock().unwrap(), vec!["c".repeat(40)]);
+        assert_eq!(s.git.head_sha().unwrap(), "c".repeat(40));
+        assert!(s.vcs.release_exists("v1.3.0").unwrap());
+        // Nothing is committed or re-tagged.
+        assert!(s.git.committed.lock().unwrap().is_empty());
+        assert!(s.git.created_tags.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn resume_dry_run_does_not_move_the_checkout() {
+        let s = rerun_strategy("chore(release): v1.3.0 [skip ci]");
+        s.resume(true).unwrap().expect("release object is missing");
+        assert!(s.git.fast_forwards.lock().unwrap().is_empty());
+        assert_eq!(s.git.head_sha().unwrap(), "b".repeat(40));
+    }
+
+    #[test]
+    fn resume_runs_the_publisher_from_the_tagged_checkout() {
+        use crate::native_git::NativeGitRepository;
+
+        let root = tempfile::tempdir().unwrap();
+        let git_command = |args: &[&str]| {
+            let result = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root.path())
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        git_command(&["init", "--quiet"]);
+        git_command(&["config", "commit.gpgsign", "false"]);
+        let git = NativeGitRepository::open(root.path())
+            .unwrap()
+            .with_identity(Some("Test".into()), Some("test@example.invalid".into()));
+        let manifest = root.path().join("version");
+        std::fs::write(&manifest, "1.0.0\n").unwrap();
+        let base = git
+            .stage_and_commit(&["version"], "feat: base")
+            .unwrap()
+            .unwrap();
+        std::fs::write(&manifest, "1.1.0\n").unwrap();
+        let tag = "v1.1.0";
+        let release = git
+            .stage_and_commit(&["version"], &release_commit_message(tag))
+            .unwrap()
+            .unwrap();
+        git.force_create_tag(tag, &release).unwrap();
+        git_command(&["checkout", "--quiet", "--detach", &base]);
+
+        let config = publish_config(
+            root.path(),
+            "test \"$(cat version)\" = 1.1.0 && touch marker",
+            true,
+        );
+        let mut s = TrunkReleaseStrategy {
+            git,
+            vcs: FakeVcs::new(),
+            parser: TypedCommitParser::default(),
+            formatter: DefaultChangelogFormatter::new(None, default_changelog_groups()),
+            config,
+            prerelease_id: None,
+            draft: false,
+            base_ref: Some(base.clone()),
+        };
+        s.vcs
+            .create_release(tag, tag, "notes", false, false)
+            .unwrap();
+
+        assert!(matches!(s.plan(), Err(ReleaseError::NoCommits { .. })));
+        assert_eq!(s.resume(false).unwrap().unwrap().base_sha, release);
+        assert!(root.path().join("marker").exists());
+
+        // In the original checkout this check fails, but it succeeds in
+        // the tagged tree. A complete release must leave HEAD untouched.
+        git_command(&["checkout", "--quiet", "--detach", &base]);
+        s.config.packages[0].publish = Some(crate::config::PublishConfig::Custom {
+            command: "exit 1".into(),
+            check: Some("test \"$(cat version)\" = 1.1.0 && test -f marker".into()),
+            cwd: Some(".".into()),
+        });
+        assert!(s.resume(false).unwrap().is_none());
+        assert_eq!(s.git.head_sha().unwrap(), base);
+        assert_eq!(std::fs::read_to_string(manifest).unwrap(), "1.0.0\n");
+    }
+
+    /// The commit under the tag must be sr's release commit: a tag on any
+    /// other commit above the base is not this run's release.
+    #[test]
+    fn resume_ignores_a_tag_one_commit_ahead_that_is_not_a_release_commit() {
+        let s = rerun_strategy("chore(release): v2.0.0 [skip ci]");
+        assert!(s.resume(false).unwrap().is_none());
+        assert!(s.git.fast_forwards.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn resume_refuses_to_move_a_checkout_that_differs_from_the_locked_base() {
+        let s = rerun_strategy("chore(release): v1.3.0 [skip ci]");
+        s.git.set_head(&"a".repeat(40));
+
+        assert!(matches!(
+            s.resume(false),
+            Err(ReleaseError::BaseRefMoved { .. })
+        ));
+        assert!(s.git.fast_forwards.lock().unwrap().is_empty());
+        assert!(!s.vcs.release_exists("v1.3.0").unwrap());
     }
 
     #[test]

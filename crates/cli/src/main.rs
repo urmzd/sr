@@ -665,9 +665,8 @@ fn run() -> anyhow::Result<()> {
                         strategy.execute(&plan, dry_run)?;
                         plan
                     }
-                    // Nothing new to release. If this commit is the latest
-                    // tag and that release never finished, finish it
-                    // instead of reporting "no releasable changes".
+                    // Nothing new to release. Resume an incomplete tagged
+                    // release from its commit or the original CI checkout.
                     Err(e @ ReleaseError::NoCommits { .. }) => match strategy.resume(dry_run)? {
                         Some(plan) => plan,
                         None => return Err(e.into()),

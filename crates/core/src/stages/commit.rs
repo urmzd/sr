@@ -2,7 +2,7 @@
 
 use super::{Stage, StageContext};
 use crate::error::ReleaseError;
-use crate::release::resolve_paths;
+use crate::release::{release_commit_message, resolve_paths};
 
 pub struct Commit;
 
@@ -47,7 +47,7 @@ impl Stage for Commit {
                 });
             }
             let refs: Vec<&str> = paths_to_stage.iter().map(|s| s.as_str()).collect();
-            let commit_msg = format!("chore(release): {} [skip ci]", ctx.plan.tag_name);
+            let commit_msg = release_commit_message(&ctx.plan.tag_name);
             if let Some(sha) = ctx.git.stage_and_commit(&refs, &commit_msg)? {
                 ctx.release_sha = sha;
             }

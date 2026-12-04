@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use semver::Version;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::commit::Commit;
@@ -112,6 +112,46 @@ pub trait GitRepository: Send + Sync {
     fn resolve_ref(&self, ref_name: &str) -> Result<String, ReleaseError> {
         let _ = ref_name;
         self.head_sha()
+    }
+
+    /// Check that a commit has exactly one parent and the specified message.
+    fn is_direct_child_with_message(
+        &self,
+        _sha: &str,
+        _parent: &str,
+        _message: &str,
+    ) -> Result<bool, ReleaseError> {
+        Ok(false)
+    }
+
+    /// Move HEAD from the expected base to a descendant.
+    ///
+    /// Resume uses it when a CI re-run checks out the commit a release run
+    /// started from while the tag sits on the release commit above it. When
+    /// the working tree already holds `sha`'s files (a re-run that restored
+    /// the bumped manifests), only HEAD and the index move. The optional
+    /// changelog path and version allow recovery of an older prepared file
+    /// whose release commit contains a duplicate entry. Reject unrelated
+    /// staged or tracked changes.
+    fn fast_forward_to(
+        &self,
+        _base_sha: &str,
+        _sha: &str,
+        _changelog: Option<(&str, &str)>,
+    ) -> Result<(), ReleaseError> {
+        Err(ReleaseError::Git(
+            "this git backend does not support moving the checkout".into(),
+        ))
+    }
+
+    /// Inspect a commit in a temporary checkout without moving HEAD.
+    fn with_detached_checkout(
+        &self,
+        _sha: &str,
+        inspect: &mut dyn FnMut(&Path),
+    ) -> Result<(), ReleaseError> {
+        inspect(Path::new("."));
+        Ok(())
     }
 
     /// Like `commits_since`, but only includes commits that touched files under `path`.

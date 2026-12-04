@@ -6,7 +6,9 @@
 //! not sr. Every invocation asks every configured package "are you already
 //! at this version?" and runs when the answer is no.
 
-use crate::config::PackageConfig;
+use std::path::Path;
+
+use crate::config::{PackageConfig, PublishConfig};
 use crate::publishers::{PublishCtx, PublishState, publisher_for};
 
 /// Outcome of a single package's publish attempt. Reported to callers
@@ -132,6 +134,22 @@ pub fn publish_needed(
         env,
     };
     matches!(publisher_for(cfg).check(&ctx), Ok(PublishState::Needed))
+}
+
+/// Check publisher state using paths relative to an isolated release checkout.
+pub(crate) fn publish_needed_in(
+    directory: &Path,
+    package: &PackageConfig,
+    version: &str,
+    tag: &str,
+    env: &[(&str, &str)],
+) -> bool {
+    let mut package = package.clone();
+    package.path = directory.join(&package.path).to_string_lossy().into_owned();
+    if let Some(PublishConfig::Custom { cwd: Some(cwd), .. }) = &mut package.publish {
+        *cwd = directory.join(&*cwd).to_string_lossy().into_owned();
+    }
+    publish_needed(&package, version, tag, env)
 }
 
 #[cfg(test)]

@@ -421,11 +421,11 @@ All three verbs emit the same flat JSON to stdout on success:
 
 Re-run `sr release` after any mid-flight failure; it picks up exactly where it left off. Tag created but release object missing? The next run creates the release object and skips tag creation. Assets uploaded but publish failed? The next run skips the upload and retries the publish.
 
-This holds after the version is tagged too. With no new commits `sr release` would normally exit `2`, but when the checkout is the latest tag's commit it first reads that release's actual state: the release object, the declared assets, and each publisher's registry check. Anything missing is completed for the tagged version (no new commit, no new tag) and the run exits `0` with that version's JSON. A complete release still exits `2`.
+After tagging, `sr release` checks whether the latest release still needs a release object, assets, or a publish. It completes those steps for the tagged version and exits `0` with that version's JSON. A complete release still exits `2`.
 
 sr only resumes what it can observe on the released tree, which sets three limits:
 
-- The checkout must be the tagged commit. Re-dispatch the workflow on the release branch rather than using "Re-run failed jobs", which checks out the commit from before the release commit.
+- Check out the tagged commit or the parent of sr's release commit. GitHub's "Re-run failed jobs" checks out that parent. sr moves it to the tagged commit if the tracked files are clean or already match the release commit. Unrelated staged or tracked edits stop the run.
 - A `custom` publisher needs a `check` command to be retried on its own; without one its state is unknown.
 - Draft releases are skipped, since GitHub cannot look a draft up by tag.
 
