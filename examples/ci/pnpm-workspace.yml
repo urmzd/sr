@@ -1,6 +1,11 @@
 # pnpm workspace release — `pnpm publish -r` handles the recursive publish.
 # `sr prepare` bumps every member's package.json first so pnpm sees the new
 # versions when it packs.
+#
+# npm trusted publishing: pnpm 11 trades the job's GitHub OIDC token for a
+# short-lived publish token itself. Each published package needs its own
+# trusted publisher on npmjs.com. Do not set `registry-url` or
+# `NODE_AUTH_TOKEN`. See README.md in this folder.
 
 name: Release
 on:
@@ -10,8 +15,10 @@ on:
 jobs:
   release:
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -19,12 +26,11 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
-          registry-url: "https://registry.npmjs.org/"
+          node-version: "24"
 
       - uses: pnpm/action-setup@v4
         with:
-          version: 9
+          version: 11
 
       - run: pnpm install --frozen-lockfile
 
@@ -39,5 +45,3 @@ jobs:
       #
       # For a simple JS-only workspace, skip the split:
       - uses: urmzd/sr@v9
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
