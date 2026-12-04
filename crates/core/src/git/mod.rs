@@ -114,6 +114,15 @@ pub trait GitRepository: Send + Sync {
         self.head_sha()
     }
 
+    /// Move HEAD forward to `sha`, which must be a descendant of HEAD.
+    ///
+    /// Resume uses it when a CI re-run checks out the commit a release run
+    /// started from while the tag sits on the release commit above it. When
+    /// the working tree already holds `sha`'s files (a re-run that restored
+    /// the bumped manifests), only HEAD and the index move. Any other local
+    /// change, or a `sha` that is not ahead of HEAD, is an error.
+    fn fast_forward_to(&self, sha: &str) -> Result<(), ReleaseError>;
+
     /// Like `commits_since`, but only includes commits that touched files under `path`.
     fn commits_since_in_path(
         &self,

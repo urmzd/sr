@@ -360,6 +360,34 @@ impl GitRepository for NativeGitRepository {
         self.git(&["rev-parse", "HEAD"])
     }
 
+    fn fast_forward_to(&self, sha: &str) -> Result<(), ReleaseError> {
+        let head = self.head_sha()?;
+        if head == sha {
+            return Ok(());
+        }
+        if self
+            .git(&["merge-base", "--is-ancestor", &head, sha])
+            .is_err()
+        {
+            return Err(ReleaseError::Git(format!(
+                "cannot move the checkout to {sha}: it is not ahead of HEAD ({head})"
+            )));
+        }
+        // `git diff --quiet <sha>` succeeds when every tracked file in the
+        // working tree already matches `sha`: move HEAD and the index only.
+        if self.git(&["diff", "--quiet", sha]).is_ok() {
+            self.git(&["reset", "--quiet", "--mixed", sha])?;
+            return Ok(());
+        }
+        self.git(&["merge", "--ff-only", "--quiet", sha])
+            .map(|_| ())
+            .map_err(|e| {
+                ReleaseError::Git(format!(
+                    "cannot move the checkout to {sha}: local changes differ from it ({e})"
+                ))
+            })
+    }
+
     fn resolve_ref(&self, ref_name: &str) -> Result<String, ReleaseError> {
         self.git(&["rev-parse", "--verify", &format!("{ref_name}^{{commit}}")])
     }
@@ -429,6 +457,85 @@ mod tests {
         repo.push_tag("v0.1.0").unwrap();
         assert!(repo.remote_tag_exists("v0.1.0").unwrap());
         assert!(!repo.remote_tag_exists("v0.1.1").unwrap());
+    }
+
+    /// A repo with `base` and, on top of it, a release commit that bumps
+    /// `Cargo.toml`, checked out at `base`. Returns (repo, base, release).
+    fn repo_below_release_commit(root: &Path) -> (NativeGitRepository, String, String) {
+        assert!(
+            Command::new("git")
+                .args(["init", "--quiet"])
+                .arg(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let repo = NativeGitRepository::open(root)
+            .unwrap()
+            .with_identity(Some("Test".into()), Some("test@example.invalid".into()));
+        repo.git(&["config", "commit.gpgsign", "false"]).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "version = \"1.0.0\"\n").unwrap();
+        repo.git(&["add", "Cargo.toml"]).unwrap();
+        repo.git(&["commit", "--quiet", "-m", "feat: base"])
+            .unwrap();
+        let base = repo.head_sha().unwrap();
+        std::fs::write(root.join("Cargo.toml"), "version = \"1.1.0\"\n").unwrap();
+        repo.git(&[
+            "commit",
+            "--quiet",
+            "-am",
+            "chore(release): v1.1.0 [skip ci]",
+        ])
+        .unwrap();
+        let release = repo.head_sha().unwrap();
+        repo.git(&["checkout", "--quiet", "--detach", &base])
+            .unwrap();
+        (repo, base, release)
+    }
+
+    #[test]
+    fn fast_forward_moves_a_clean_checkout_to_the_release_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let (repo, _base, release) = repo_below_release_commit(root.path());
+        repo.fast_forward_to(&release).unwrap();
+        assert_eq!(repo.head_sha().unwrap(), release);
+        let manifest = std::fs::read_to_string(root.path().join("Cargo.toml")).unwrap();
+        assert!(manifest.contains("1.1.0"));
+    }
+
+    /// The three-job flow restores the bumped manifests before `sr release`,
+    /// so a re-run's working tree already matches the release commit.
+    #[test]
+    fn fast_forward_accepts_a_working_tree_that_already_matches() {
+        let root = tempfile::tempdir().unwrap();
+        let (repo, _base, release) = repo_below_release_commit(root.path());
+        std::fs::write(root.path().join("Cargo.toml"), "version = \"1.1.0\"\n").unwrap();
+        repo.fast_forward_to(&release).unwrap();
+        assert_eq!(repo.head_sha().unwrap(), release);
+        assert_eq!(repo.git(&["status", "--porcelain"]).unwrap(), "");
+    }
+
+    #[test]
+    fn fast_forward_refuses_other_local_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let (repo, base, release) = repo_below_release_commit(root.path());
+        std::fs::write(root.path().join("Cargo.toml"), "version = \"9.9.9\"\n").unwrap();
+        let err = repo.fast_forward_to(&release).unwrap_err().to_string();
+        assert!(err.contains("local changes differ"), "{err}");
+        assert_eq!(repo.head_sha().unwrap(), base);
+        let manifest = std::fs::read_to_string(root.path().join("Cargo.toml")).unwrap();
+        assert!(manifest.contains("9.9.9"), "the local edit is kept");
+    }
+
+    #[test]
+    fn fast_forward_refuses_a_commit_that_is_not_ahead() {
+        let root = tempfile::tempdir().unwrap();
+        let (repo, base, release) = repo_below_release_commit(root.path());
+        repo.git(&["checkout", "--quiet", "--detach", &release])
+            .unwrap();
+        let err = repo.fast_forward_to(&base).unwrap_err().to_string();
+        assert!(err.contains("not ahead of HEAD"), "{err}");
+        assert_eq!(repo.head_sha().unwrap(), release);
     }
 
     #[test]

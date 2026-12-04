@@ -255,9 +255,11 @@ where
 
     /// Rebuild the plan of the release already tagged at the base commit.
     ///
-    /// `None` unless the base commit is exactly the commit of the tag `plan`
-    /// measures from: the tree being published must be the tagged tree, so a
-    /// checkout that sits before or after the tag is never resumed.
+    /// `None` unless the tag `plan` measures from is the base commit, or
+    /// sr's release commit made directly on it: a CI re-run checks out the
+    /// commit the release run started from, one below the tag. The plan's
+    /// `base_sha` is always the tagged commit, because the tree being
+    /// published must be the tagged tree; `resume` moves the checkout there.
     fn tagged_plan(&self) -> Result<Option<ReleasePlan>, ReleaseError> {
         let base_sha = match &self.base_ref {
             Some(r) => self.git.resolve_ref(r)?,
@@ -280,7 +282,7 @@ where
             return Ok(None);
         };
         let tag = &all_tags[idx];
-        if tag.sha != base_sha {
+        if tag.sha != base_sha && !self.is_release_commit_on(&tag.sha, &base_sha)? {
             return Ok(None);
         }
 
@@ -337,9 +339,21 @@ where
             tag_name: tag.name.clone(),
             floating_tag_name,
             prerelease: is_prerelease,
-            base_sha,
+            base_sha: tag.sha.clone(),
             packages,
         }))
+    }
+
+    /// True when `tag_sha` is sr's release commit made directly on
+    /// `base_sha`: the only commit in `base_sha..tag_sha`, with the release
+    /// commit's message. `fast_forward_to` then checks that `base_sha` is
+    /// its parent before anything moves.
+    fn is_release_commit_on(&self, tag_sha: &str, base_sha: &str) -> Result<bool, ReleaseError> {
+        let between = self.git.commits_between(Some(base_sha), tag_sha)?;
+        Ok(matches!(
+            between.as_slice(),
+            [only] if only.sha == tag_sha && only.message.starts_with("chore(release):")
+        ))
     }
 
     /// Render the release name from the configured template, or fall back to the tag name.
@@ -677,7 +691,28 @@ where
         let Some(plan) = self.tagged_plan()? else {
             return Ok(None);
         };
-        self.ensure_at_base(&plan)?;
+        // A CI re-run sits on the commit below the release commit. Publish
+        // from the tagged tree: move the checkout up to it first.
+        let head = self.git.head_sha()?;
+        if head != plan.base_sha {
+            if dry_run {
+                eprintln!(
+                    "[dry-run] Would move the checkout from {} to {}, the release commit of {}",
+                    short_sha(&head),
+                    short_sha(&plan.base_sha),
+                    plan.tag_name
+                );
+            } else {
+                self.git.fast_forward_to(&plan.base_sha)?;
+                eprintln!(
+                    "Moved the checkout from {} to {}, the release commit of {}",
+                    short_sha(&head),
+                    short_sha(&plan.base_sha),
+                    plan.tag_name
+                );
+                self.ensure_at_base(&plan)?;
+            }
+        }
         let version_str = plan.next_version.to_string();
         let changelog_body = self.format_changelog(&plan)?;
         let release_name = self.release_name(&plan);
@@ -766,6 +801,11 @@ where
         }
         Ok(Some(plan))
     }
+}
+
+/// The first 7 characters of a commit SHA, for messages.
+fn short_sha(sha: &str) -> &str {
+    &sha[..sha.len().min(7)]
 }
 
 /// Build release env vars as owned strings.
@@ -868,6 +908,11 @@ mod tests {
         between_calls: Mutex<Vec<(Option<String>, String)>>,
         /// When true, push() reports a non-fast-forward rejection.
         reject_push: bool,
+        /// Targets passed to fast_forward_to.
+        fast_forwards: Mutex<Vec<String>>,
+        /// Exact answers for specific (from, to) ranges; any other range
+        /// returns `commits`.
+        ranges: Vec<(Option<String>, String, Vec<Commit>)>,
     }
 
     impl FakeGit {
@@ -890,6 +935,8 @@ mod tests {
                 force_pushed_tags: Mutex::new(Vec::new()),
                 between_calls: Mutex::new(Vec::new()),
                 reject_push: false,
+                fast_forwards: Mutex::new(Vec::new()),
+                ranges: Vec::new(),
             }
         }
 
@@ -975,6 +1022,13 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((from.map(|s| s.to_string()), to.to_string()));
+            if let Some((_, _, commits)) = self
+                .ranges
+                .iter()
+                .find(|(f, t, _)| f.as_deref() == from && t == to)
+            {
+                return Ok(commits.clone());
+            }
             Ok(self.commits.clone())
         }
 
@@ -1000,6 +1054,12 @@ mod tests {
 
         fn head_sha(&self) -> Result<String, ReleaseError> {
             Ok(self.head.lock().unwrap().clone())
+        }
+
+        fn fast_forward_to(&self, sha: &str) -> Result<(), ReleaseError> {
+            self.fast_forwards.lock().unwrap().push(sha.to_string());
+            self.set_head(sha);
+            Ok(())
         }
 
         fn resolve_ref(&self, ref_name: &str) -> Result<String, ReleaseError> {
@@ -2245,6 +2305,78 @@ mod tests {
             cwd: Some(dir.to_str().unwrap().into()),
         });
         config
+    }
+
+    /// A CI re-run: the checkout is the commit the release run started
+    /// from ("b"), and `v1.3.0` sits on the release commit above it ("c").
+    fn rerun_strategy(release_commit_message: &str) -> TestStrategy {
+        let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let mut s = make_strategy(
+            vec![tag_at("1.2.3", "a"), tag_at("1.3.0", "c")],
+            vec![],
+            test_config(),
+        );
+        // As git answers: the base is below the tag, so nothing is new;
+        // base..tag is the one commit on top; a..tag is the released work.
+        s.git.ranges = vec![
+            (Some(c.clone()), b.clone(), vec![]),
+            (
+                Some(b.clone()),
+                c.clone(),
+                vec![Commit {
+                    sha: c.clone(),
+                    message: release_commit_message.into(),
+                }],
+            ),
+            (
+                Some(a),
+                c,
+                vec![Commit {
+                    sha: b.clone(),
+                    message: "feat: the released work".into(),
+                }],
+            ),
+        ];
+        s.base_ref = Some(b.clone());
+        s.git.set_head(&b);
+        assert!(matches!(
+            s.plan().unwrap_err(),
+            ReleaseError::NoCommits { .. }
+        ));
+        s
+    }
+
+    #[test]
+    fn resume_finishes_a_release_from_the_commit_below_its_release_commit() {
+        let s = rerun_strategy("chore(release): v1.3.0 [skip ci]");
+        let plan = s.resume(false).unwrap().expect("release object is missing");
+
+        assert_eq!(plan.tag_name, "v1.3.0");
+        // The tagged tree is what gets published: the checkout moved up.
+        assert_eq!(plan.base_sha, "c".repeat(40));
+        assert_eq!(*s.git.fast_forwards.lock().unwrap(), vec!["c".repeat(40)]);
+        assert_eq!(s.git.head_sha().unwrap(), "c".repeat(40));
+        assert!(s.vcs.release_exists("v1.3.0").unwrap());
+        // Nothing is committed or re-tagged.
+        assert!(s.git.committed.lock().unwrap().is_empty());
+        assert!(s.git.created_tags.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn resume_dry_run_does_not_move_the_checkout() {
+        let s = rerun_strategy("chore(release): v1.3.0 [skip ci]");
+        s.resume(true).unwrap().expect("release object is missing");
+        assert!(s.git.fast_forwards.lock().unwrap().is_empty());
+        assert_eq!(s.git.head_sha().unwrap(), "b".repeat(40));
+    }
+
+    /// The commit under the tag must be sr's release commit: a tag on any
+    /// other commit above the base is not this run's release.
+    #[test]
+    fn resume_ignores_a_tag_one_commit_ahead_that_is_not_a_release_commit() {
+        let s = rerun_strategy("feat: someone else's change");
+        assert!(s.resume(false).unwrap().is_none());
+        assert!(s.git.fast_forwards.lock().unwrap().is_empty());
     }
 
     #[test]

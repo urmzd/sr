@@ -421,11 +421,11 @@ All three verbs emit the same flat JSON to stdout on success:
 
 Re-run `sr release` after any mid-flight failure; it picks up exactly where it left off. Tag created but release object missing? The next run creates the release object and skips tag creation. Assets uploaded but publish failed? The next run skips the upload and retries the publish.
 
-This holds after the version is tagged too. With no new commits `sr release` would normally exit `2`, but when the checkout is the latest tag's commit it first reads that release's actual state: the release object, the declared assets, and each publisher's registry check. Anything missing is completed for the tagged version (no new commit, no new tag) and the run exits `0` with that version's JSON. A complete release still exits `2`.
+This holds after the version is tagged too. With no new commits `sr release` would normally exit `2`, but when the checkout is the latest tag's commit, or the commit that sr's release commit for that tag sits on, it first reads that release's actual state: the release object, the declared assets, and each publisher's registry check. Anything missing is completed for the tagged version (no new commit, no new tag) and the run exits `0` with that version's JSON. A complete release still exits `2`.
 
 sr only resumes what it can observe on the released tree, which sets three limits:
 
-- The checkout must be the tagged commit. Re-dispatch the workflow on the release branch rather than using "Re-run failed jobs", which checks out the commit from before the release commit.
+- The checkout must be the tagged commit, or the commit right below sr's release commit, which is what "Re-run failed jobs" checks out. In the second case sr moves the checkout up to the tagged commit before it publishes. It does so only when the working tree is clean or already matches the release commit (for example, manifests restored after `sr prepare`). Any other local change stops the run.
 - A `custom` publisher needs a `check` command to be retried on its own; without one its state is unknown.
 - Draft releases are skipped, since GitHub cannot look a draft up by tag.
 
