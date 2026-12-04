@@ -360,10 +360,23 @@ impl GitRepository for NativeGitRepository {
         self.git(&["rev-parse", "HEAD"])
     }
 
-    fn fast_forward_to(&self, sha: &str) -> Result<(), ReleaseError> {
+    fn is_direct_child_with_message(
+        &self,
+        sha: &str,
+        parent: &str,
+        message: &str,
+    ) -> Result<bool, ReleaseError> {
+        let metadata = self.git(&["show", "--no-patch", "--format=%P%n%B", sha, "--"])?;
+        Ok(metadata.split_once('\n') == Some((parent, message)))
+    }
+
+    fn fast_forward_to(&self, base_sha: &str, sha: &str) -> Result<(), ReleaseError> {
         let head = self.head_sha()?;
-        if head == sha {
-            return Ok(());
+        if head != base_sha {
+            return Err(ReleaseError::BaseRefMoved {
+                expected: base_sha.into(),
+                actual: head,
+            });
         }
         if self
             .git(&["merge-base", "--is-ancestor", &head, sha])
@@ -373,19 +386,29 @@ impl GitRepository for NativeGitRepository {
                 "cannot move the checkout to {sha}: it is not ahead of HEAD ({head})"
             )));
         }
-        // `git diff --quiet <sha>` succeeds when every tracked file in the
-        // working tree already matches `sha`: move HEAD and the index only.
-        if self.git(&["diff", "--quiet", sha]).is_ok() {
+        // Check both the index and working tree: comparing the working tree
+        // alone can miss staged content overwritten by an unstaged edit.
+        let index_matches_base = self.git(&["diff", "--quiet", "--cached", base_sha]).is_ok();
+        let index_matches_release = self.git(&["diff", "--quiet", "--cached", sha]).is_ok();
+        if (index_matches_base || index_matches_release)
+            && self.git(&["diff", "--quiet", sha]).is_ok()
+        {
             self.git(&["reset", "--quiet", "--mixed", sha])?;
             return Ok(());
         }
-        self.git(&["merge", "--ff-only", "--quiet", sha])
-            .map(|_| ())
-            .map_err(|e| {
-                ReleaseError::Git(format!(
-                    "cannot move the checkout to {sha}: local changes differ from it ({e})"
-                ))
-            })
+        if !index_matches_base || self.git(&["diff", "--quiet", base_sha]).is_err() {
+            return Err(ReleaseError::Git(format!(
+                "cannot move the checkout to {sha}: local changes differ from it"
+            )));
+        }
+        self.git(&[
+            "merge",
+            "--ff-only",
+            "--no-overwrite-ignore",
+            "--quiet",
+            sha,
+        ])?;
+        Ok(())
     }
 
     fn resolve_ref(&self, ref_name: &str) -> Result<String, ReleaseError> {
@@ -475,7 +498,8 @@ mod tests {
             .with_identity(Some("Test".into()), Some("test@example.invalid".into()));
         repo.git(&["config", "commit.gpgsign", "false"]).unwrap();
         std::fs::write(root.join("Cargo.toml"), "version = \"1.0.0\"\n").unwrap();
-        repo.git(&["add", "Cargo.toml"]).unwrap();
+        std::fs::write(root.join("README.md"), "Original readme\n").unwrap();
+        repo.git(&["add", "Cargo.toml", "README.md"]).unwrap();
         repo.git(&["commit", "--quiet", "-m", "feat: base"])
             .unwrap();
         let base = repo.head_sha().unwrap();
@@ -496,9 +520,16 @@ mod tests {
     #[test]
     fn fast_forward_moves_a_clean_checkout_to_the_release_commit() {
         let root = tempfile::tempdir().unwrap();
-        let (repo, _base, release) = repo_below_release_commit(root.path());
-        repo.fast_forward_to(&release).unwrap();
+        let (repo, base, release) = repo_below_release_commit(root.path());
+        assert!(
+            repo.is_direct_child_with_message(&release, &base, "chore(release): v1.1.0 [skip ci]")
+                .unwrap()
+        );
+        let artifact = root.path().join("release-asset");
+        std::fs::write(&artifact, "built binary").unwrap();
+        repo.fast_forward_to(&base, &release).unwrap();
         assert_eq!(repo.head_sha().unwrap(), release);
+        assert_eq!(std::fs::read_to_string(artifact).unwrap(), "built binary");
         let manifest = std::fs::read_to_string(root.path().join("Cargo.toml")).unwrap();
         assert!(manifest.contains("1.1.0"));
     }
@@ -508,9 +539,9 @@ mod tests {
     #[test]
     fn fast_forward_accepts_a_working_tree_that_already_matches() {
         let root = tempfile::tempdir().unwrap();
-        let (repo, _base, release) = repo_below_release_commit(root.path());
+        let (repo, base, release) = repo_below_release_commit(root.path());
         std::fs::write(root.path().join("Cargo.toml"), "version = \"1.1.0\"\n").unwrap();
-        repo.fast_forward_to(&release).unwrap();
+        repo.fast_forward_to(&base, &release).unwrap();
         assert_eq!(repo.head_sha().unwrap(), release);
         assert_eq!(repo.git(&["status", "--porcelain"]).unwrap(), "");
     }
@@ -519,12 +550,34 @@ mod tests {
     fn fast_forward_refuses_other_local_changes() {
         let root = tempfile::tempdir().unwrap();
         let (repo, base, release) = repo_below_release_commit(root.path());
-        std::fs::write(root.path().join("Cargo.toml"), "version = \"9.9.9\"\n").unwrap();
-        let err = repo.fast_forward_to(&release).unwrap_err().to_string();
+        let readme = root.path().join("README.md");
+        std::fs::write(&readme, "Unrelated edit\n").unwrap();
+        let err = repo
+            .fast_forward_to(&base, &release)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("local changes differ"), "{err}");
         assert_eq!(repo.head_sha().unwrap(), base);
-        let manifest = std::fs::read_to_string(root.path().join("Cargo.toml")).unwrap();
-        assert!(manifest.contains("9.9.9"), "the local edit is kept");
+        assert_eq!(std::fs::read_to_string(readme).unwrap(), "Unrelated edit\n");
+    }
+
+    #[test]
+    fn fast_forward_preserves_staged_changes_when_the_worktree_matches() {
+        let root = tempfile::tempdir().unwrap();
+        let (repo, base, release) = repo_below_release_commit(root.path());
+        let readme = root.path().join("README.md");
+        std::fs::write(&readme, "Staged edit\n").unwrap();
+        repo.git(&["add", "README.md"]).unwrap();
+        std::fs::write(&readme, "Original readme\n").unwrap();
+        std::fs::write(root.path().join("Cargo.toml"), "version = \"1.1.0\"\n").unwrap();
+
+        let err = repo
+            .fast_forward_to(&base, &release)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("local changes differ"), "{err}");
+        assert_eq!(repo.head_sha().unwrap(), base);
+        assert_eq!(repo.git(&["show", ":README.md"]).unwrap(), "Staged edit");
     }
 
     #[test]
@@ -533,7 +586,10 @@ mod tests {
         let (repo, base, release) = repo_below_release_commit(root.path());
         repo.git(&["checkout", "--quiet", "--detach", &release])
             .unwrap();
-        let err = repo.fast_forward_to(&base).unwrap_err().to_string();
+        let err = repo
+            .fast_forward_to(&release, &base)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("not ahead of HEAD"), "{err}");
         assert_eq!(repo.head_sha().unwrap(), release);
     }

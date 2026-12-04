@@ -114,14 +114,28 @@ pub trait GitRepository: Send + Sync {
         self.head_sha()
     }
 
-    /// Move HEAD forward to `sha`, which must be a descendant of HEAD.
+    /// Check that a commit has exactly one parent and the specified message.
+    fn is_direct_child_with_message(
+        &self,
+        _sha: &str,
+        _parent: &str,
+        _message: &str,
+    ) -> Result<bool, ReleaseError> {
+        Ok(false)
+    }
+
+    /// Move HEAD from the expected base to a descendant.
     ///
     /// Resume uses it when a CI re-run checks out the commit a release run
     /// started from while the tag sits on the release commit above it. When
     /// the working tree already holds `sha`'s files (a re-run that restored
-    /// the bumped manifests), only HEAD and the index move. Any other local
-    /// change, or a `sha` that is not ahead of HEAD, is an error.
-    fn fast_forward_to(&self, sha: &str) -> Result<(), ReleaseError>;
+    /// the bumped manifests), only HEAD and the index move. Reject unrelated
+    /// staged or tracked changes.
+    fn fast_forward_to(&self, _base_sha: &str, _sha: &str) -> Result<(), ReleaseError> {
+        Err(ReleaseError::Git(
+            "this git backend does not support moving the checkout".into(),
+        ))
+    }
 
     /// Like `commits_since`, but only includes commits that touched files under `path`.
     fn commits_since_in_path(

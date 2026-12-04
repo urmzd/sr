@@ -74,13 +74,13 @@ pub trait ReleaseStrategy: Send + Sync {
     /// `plan` reports `NoCommits` once a version is tagged, so a release
     /// that died after tagging (release object, asset upload, or publish
     /// failed) would otherwise never be picked up again. When the base
-    /// commit is the latest tag's commit, this reads the actual state of
-    /// that release and runs the outstanding stages for the tagged version.
+    /// is the latest tag's commit or the parent of its generated release
+    /// commit, this runs the outstanding stages from the tagged checkout.
     /// No new commit or tag is created.
     ///
     /// Returns the tagged release's plan when something was outstanding
     /// (and, unless `dry_run`, has now been done). Returns `None` when the
-    /// base commit is not the latest tag, or that release is already
+    /// base commit does not match the latest tag, or that release is already
     /// complete as far as sr can observe.
     fn resume(&self, dry_run: bool) -> Result<Option<ReleasePlan>, ReleaseError>;
 }
@@ -253,19 +253,14 @@ where
         Ok(())
     }
 
-    /// Rebuild the plan of the release already tagged at the base commit.
+    /// Rebuild the plan of the release tagged at or directly after the base.
     ///
     /// `None` unless the tag `plan` measures from is the base commit, or
     /// sr's release commit made directly on it: a CI re-run checks out the
     /// commit the release run started from, one below the tag. The plan's
     /// `base_sha` is always the tagged commit, because the tree being
     /// published must be the tagged tree; `resume` moves the checkout there.
-    fn tagged_plan(&self) -> Result<Option<ReleasePlan>, ReleaseError> {
-        let base_sha = match &self.base_ref {
-            Some(r) => self.git.resolve_ref(r)?,
-            None => self.git.head_sha()?,
-        };
-
+    fn tagged_plan(&self, base_sha: &str) -> Result<Option<ReleasePlan>, ReleaseError> {
         // Same reference tag as `plan`: latest stable for a stable release,
         // latest of any kind for a pre-release.
         let all_tags = self.git.all_tags(&self.config.git.tag_prefix)?;
@@ -282,7 +277,13 @@ where
             return Ok(None);
         };
         let tag = &all_tags[idx];
-        if tag.sha != base_sha && !self.is_release_commit_on(&tag.sha, &base_sha)? {
+        if tag.sha != base_sha
+            && !self.git.is_direct_child_with_message(
+                &tag.sha,
+                base_sha,
+                &release_commit_message(&tag.name),
+            )?
+        {
             return Ok(None);
         }
 
@@ -342,18 +343,6 @@ where
             base_sha: tag.sha.clone(),
             packages,
         }))
-    }
-
-    /// True when `tag_sha` is sr's release commit made directly on
-    /// `base_sha`: the only commit in `base_sha..tag_sha`, with the release
-    /// commit's message. `fast_forward_to` then checks that `base_sha` is
-    /// its parent before anything moves.
-    fn is_release_commit_on(&self, tag_sha: &str, base_sha: &str) -> Result<bool, ReleaseError> {
-        let between = self.git.commits_between(Some(base_sha), tag_sha)?;
-        Ok(matches!(
-            between.as_slice(),
-            [only] if only.sha == tag_sha && only.message.starts_with("chore(release):")
-        ))
     }
 
     /// Render the release name from the configured template, or fall back to the tag name.
@@ -688,12 +677,22 @@ where
     }
 
     fn resume(&self, dry_run: bool) -> Result<Option<ReleasePlan>, ReleaseError> {
-        let Some(plan) = self.tagged_plan()? else {
+        let head = self.git.head_sha()?;
+        let base_sha = match &self.base_ref {
+            Some(r) => self.git.resolve_ref(r)?,
+            None => head.clone(),
+        };
+        let Some(plan) = self.tagged_plan(&base_sha)? else {
             return Ok(None);
         };
+        if head != base_sha {
+            return Err(ReleaseError::BaseRefMoved {
+                expected: base_sha,
+                actual: head,
+            });
+        }
         // A CI re-run sits on the commit below the release commit. Publish
         // from the tagged tree: move the checkout up to it first.
-        let head = self.git.head_sha()?;
         if head != plan.base_sha {
             if dry_run {
                 eprintln!(
@@ -703,7 +702,7 @@ where
                     plan.tag_name
                 );
             } else {
-                self.git.fast_forward_to(&plan.base_sha)?;
+                self.git.fast_forward_to(&base_sha, &plan.base_sha)?;
                 eprintln!(
                     "Moved the checkout from {} to {}, the release commit of {}",
                     short_sha(&head),
@@ -801,6 +800,10 @@ where
         }
         Ok(Some(plan))
     }
+}
+
+pub(crate) fn release_commit_message(tag: &str) -> String {
+    format!("chore(release): {tag} [skip ci]")
 }
 
 /// The first 7 characters of a commit SHA, for messages.
@@ -1056,7 +1059,20 @@ mod tests {
             Ok(self.head.lock().unwrap().clone())
         }
 
-        fn fast_forward_to(&self, sha: &str) -> Result<(), ReleaseError> {
+        fn is_direct_child_with_message(
+            &self,
+            sha: &str,
+            parent: &str,
+            message: &str,
+        ) -> Result<bool, ReleaseError> {
+            Ok(self.ranges.iter().any(|(from, to, commits)| {
+                from.as_deref() == Some(parent)
+                    && to == sha
+                    && matches!(commits.as_slice(), [commit] if commit.sha == sha && commit.message == message)
+            }))
+        }
+
+        fn fast_forward_to(&self, _base_sha: &str, sha: &str) -> Result<(), ReleaseError> {
             self.fast_forwards.lock().unwrap().push(sha.to_string());
             self.set_head(sha);
             Ok(())
@@ -2370,13 +2386,87 @@ mod tests {
         assert_eq!(s.git.head_sha().unwrap(), "b".repeat(40));
     }
 
+    #[test]
+    fn resume_runs_the_publisher_from_the_tagged_checkout() {
+        use crate::native_git::NativeGitRepository;
+
+        let root = tempfile::tempdir().unwrap();
+        let git_command = |args: &[&str]| {
+            let result = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root.path())
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        git_command(&["init", "--quiet"]);
+        git_command(&["config", "commit.gpgsign", "false"]);
+        let git = NativeGitRepository::open(root.path())
+            .unwrap()
+            .with_identity(Some("Test".into()), Some("test@example.invalid".into()));
+        let manifest = root.path().join("version");
+        std::fs::write(&manifest, "1.0.0\n").unwrap();
+        let base = git
+            .stage_and_commit(&["version"], "feat: base")
+            .unwrap()
+            .unwrap();
+        std::fs::write(&manifest, "1.1.0\n").unwrap();
+        let tag = "v1.1.0";
+        let release = git
+            .stage_and_commit(&["version"], &release_commit_message(tag))
+            .unwrap()
+            .unwrap();
+        git.force_create_tag(tag, &release).unwrap();
+        git_command(&["checkout", "--quiet", "--detach", &base]);
+
+        let config = publish_config(
+            root.path(),
+            "test \"$(cat version)\" = 1.1.0 && touch marker",
+            true,
+        );
+        let s = TrunkReleaseStrategy {
+            git,
+            vcs: FakeVcs::new(),
+            parser: TypedCommitParser::default(),
+            formatter: DefaultChangelogFormatter::new(None, default_changelog_groups()),
+            config,
+            prerelease_id: None,
+            draft: false,
+            base_ref: Some(base),
+        };
+        s.vcs
+            .create_release(tag, tag, "notes", false, false)
+            .unwrap();
+
+        assert!(matches!(s.plan(), Err(ReleaseError::NoCommits { .. })));
+        assert_eq!(s.resume(false).unwrap().unwrap().base_sha, release);
+        assert!(root.path().join("marker").exists());
+    }
+
     /// The commit under the tag must be sr's release commit: a tag on any
     /// other commit above the base is not this run's release.
     #[test]
     fn resume_ignores_a_tag_one_commit_ahead_that_is_not_a_release_commit() {
-        let s = rerun_strategy("feat: someone else's change");
+        let s = rerun_strategy("chore(release): v2.0.0 [skip ci]");
         assert!(s.resume(false).unwrap().is_none());
         assert!(s.git.fast_forwards.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn resume_refuses_to_move_a_checkout_that_differs_from_the_locked_base() {
+        let s = rerun_strategy("chore(release): v1.3.0 [skip ci]");
+        s.git.set_head(&"a".repeat(40));
+
+        assert!(matches!(
+            s.resume(false),
+            Err(ReleaseError::BaseRefMoved { .. })
+        ));
+        assert!(s.git.fast_forwards.lock().unwrap().is_empty());
+        assert!(!s.vcs.release_exists("v1.3.0").unwrap());
     }
 
     #[test]
