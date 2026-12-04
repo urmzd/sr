@@ -48,6 +48,11 @@ impl NativeGitRepository {
     }
 
     fn git(&self, args: &[&str]) -> Result<String, ReleaseError> {
+        let stdout = self.git_bytes(args)?;
+        Ok(String::from_utf8_lossy(&stdout).trim().to_string())
+    }
+
+    fn git_bytes(&self, args: &[&str]) -> Result<Vec<u8>, ReleaseError> {
         let mut cmd = Command::new("git");
         // Prevent git from ever blocking on interactive credential prompts.
         // This makes unauthenticated operations fail fast instead of hanging.
@@ -87,7 +92,105 @@ impl NativeGitRepository {
             )));
         }
 
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        Ok(output.stdout)
+    }
+
+    fn restore_legacy_changelog(
+        &self,
+        sha: &str,
+        path: &str,
+        version: &str,
+    ) -> Result<bool, ReleaseError> {
+        let path = self.path.join(path);
+        if !path.symlink_metadata().is_ok_and(|info| info.is_file()) {
+            return Ok(false);
+        }
+        let absolute = path.canonicalize().map_err(anyhow::Error::from)?;
+        let root = PathBuf::from(self.git(&["rev-parse", "--show-toplevel"])?)
+            .canonicalize()
+            .map_err(anyhow::Error::from)?;
+        let Some(relative) = absolute.strip_prefix(root).ok().and_then(Path::to_str) else {
+            return Ok(false);
+        };
+        let relative = relative.replace(std::path::MAIN_SEPARATOR, "/");
+        if self.git_bytes(&[
+            "diff",
+            "--no-renames",
+            "--no-relative",
+            "--name-only",
+            "-z",
+            sha,
+            "--",
+        ])? != format!("{relative}\0").as_bytes()
+        {
+            return Ok(false);
+        }
+        let prepared = std::fs::read_to_string(path).map_err(anyhow::Error::from)?;
+        let tagged = String::from_utf8(self.git_bytes(&[
+            "cat-file",
+            "--filters",
+            &format!("{sha}:{relative}"),
+        ])?)
+        .map_err(anyhow::Error::from)?;
+        let Some((prepared_header, prepared_entries)) = prepared.split_once("\n\n") else {
+            return Ok(false);
+        };
+        let Some((tagged_header, tagged_entries)) = tagged.split_once("\n\n") else {
+            return Ok(false);
+        };
+        // Older versions inserted the release heading twice. Accept only
+        // the original prepared file, preserved verbatim after that insert.
+        let heading = format!("## {version} (");
+        if prepared_header != tagged_header
+            || !prepared_entries.trim_start().starts_with(&heading)
+            || !tagged_entries
+                .strip_suffix(prepared_entries)
+                .is_some_and(|inserted| inserted.starts_with(&heading))
+        {
+            return Ok(false);
+        }
+        self.git(&[
+            "restore",
+            "--worktree",
+            "--source",
+            sha,
+            "--",
+            &format!(":(top,literal){relative}"),
+        ])?;
+        Ok(true)
+    }
+
+    fn copy_untracked_files(&self, checkout: &Path) -> Result<(), ReleaseError> {
+        let root = PathBuf::from(self.git(&["rev-parse", "--show-toplevel"])?);
+        let paths = self.git_bytes(&[
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "--full-name",
+            "-z",
+        ])?;
+        for path in paths
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+        {
+            let Ok(path) = std::str::from_utf8(path) else {
+                continue;
+            };
+            let source = root.join(path);
+            let target = checkout.join(path);
+            if !source.symlink_metadata().is_ok_and(|info| info.is_file())
+                || target.ancestors().take_while(|p| *p != checkout).any(|p| {
+                    p.symlink_metadata()
+                        .is_ok_and(|info| !info.is_dir() || p == target)
+                })
+            {
+                continue;
+            }
+            std::fs::create_dir_all(target.parent().expect("file under checkout"))
+                .map_err(anyhow::Error::from)?;
+            std::fs::copy(source, target).map_err(anyhow::Error::from)?;
+        }
+        Ok(())
     }
 
     /// Parse owner/repo from a git remote URL.
@@ -370,7 +473,12 @@ impl GitRepository for NativeGitRepository {
         Ok(metadata.split_once('\n') == Some((parent, message)))
     }
 
-    fn fast_forward_to(&self, base_sha: &str, sha: &str) -> Result<(), ReleaseError> {
+    fn fast_forward_to(
+        &self,
+        base_sha: &str,
+        sha: &str,
+        changelog: Option<(&str, &str)>,
+    ) -> Result<(), ReleaseError> {
         let head = self.head_sha()?;
         if head != base_sha {
             return Err(ReleaseError::BaseRefMoved {
@@ -396,23 +504,56 @@ impl GitRepository for NativeGitRepository {
             self.git(&["reset", "--quiet", "--mixed", sha])?;
             return Ok(());
         }
-        if !index_matches_base || self.git(&["diff", "--quiet", base_sha]).is_err() {
-            return Err(ReleaseError::Git(format!(
-                "cannot move the checkout to {sha}: local changes differ from it"
-            )));
+        if index_matches_base && self.git(&["diff", "--quiet", base_sha]).is_ok() {
+            self.git(&[
+                "merge",
+                "--ff-only",
+                "--no-overwrite-ignore",
+                "--quiet",
+                sha,
+            ])?;
+            return Ok(());
         }
-        self.git(&[
-            "merge",
-            "--ff-only",
-            "--no-overwrite-ignore",
-            "--quiet",
-            sha,
-        ])?;
-        Ok(())
+        if (index_matches_base || index_matches_release)
+            && let Some((path, version)) = changelog
+            && self.restore_legacy_changelog(sha, path, version)?
+            && self.git(&["diff", "--quiet", sha]).is_ok()
+        {
+            self.git(&["reset", "--quiet", "--mixed", sha])?;
+            return Ok(());
+        }
+        Err(ReleaseError::Git(format!(
+            "cannot move the checkout to {sha}: local changes differ from it"
+        )))
     }
 
     fn resolve_ref(&self, ref_name: &str) -> Result<String, ReleaseError> {
         self.git(&["rev-parse", "--verify", &format!("{ref_name}^{{commit}}")])
+    }
+
+    fn with_detached_checkout(
+        &self,
+        sha: &str,
+        inspect: &mut dyn FnMut(&Path),
+    ) -> Result<(), ReleaseError> {
+        let prefix = self.git(&["rev-parse", "--show-prefix"])?;
+        let temp = tempfile::Builder::new()
+            .prefix("sr-publisher-check-")
+            .tempdir()
+            .map_err(|e| ReleaseError::Git(format!("cannot create publisher checkout: {e}")))?;
+        let checkout = temp.path().join("checkout");
+        let path = checkout.to_str().ok_or_else(|| {
+            ReleaseError::Git("publisher checkout path is not valid UTF-8".into())
+        })?;
+        self.git(&["worktree", "add", "--detach", "--quiet", path, sha])?;
+        // Custom checks can also consult local input files that the actual
+        // fast-forward would preserve. Leave tagged paths untouched.
+        let result = self
+            .copy_untracked_files(&checkout)
+            .map(|()| inspect(&checkout.join(prefix)));
+        let cleanup = self.git(&["worktree", "remove", "--force", path]);
+        result?;
+        cleanup.map(|_| ())
     }
 
     fn commits_since_in_path(
@@ -499,7 +640,9 @@ mod tests {
         repo.git(&["config", "commit.gpgsign", "false"]).unwrap();
         std::fs::write(root.join("Cargo.toml"), "version = \"1.0.0\"\n").unwrap();
         std::fs::write(root.join("README.md"), "Original readme\n").unwrap();
-        repo.git(&["add", "Cargo.toml", "README.md"]).unwrap();
+        std::fs::write(root.join("CHANGELOG.md"), "# Changelog\n").unwrap();
+        repo.git(&["add", "Cargo.toml", "README.md", "CHANGELOG.md"])
+            .unwrap();
         repo.git(&["commit", "--quiet", "-m", "feat: base"])
             .unwrap();
         let base = repo.head_sha().unwrap();
@@ -527,7 +670,7 @@ mod tests {
         );
         let artifact = root.path().join("release-asset");
         std::fs::write(&artifact, "built binary").unwrap();
-        repo.fast_forward_to(&base, &release).unwrap();
+        repo.fast_forward_to(&base, &release, None).unwrap();
         assert_eq!(repo.head_sha().unwrap(), release);
         assert_eq!(std::fs::read_to_string(artifact).unwrap(), "built binary");
         let manifest = std::fs::read_to_string(root.path().join("Cargo.toml")).unwrap();
@@ -541,7 +684,41 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (repo, base, release) = repo_below_release_commit(root.path());
         std::fs::write(root.path().join("Cargo.toml"), "version = \"1.1.0\"\n").unwrap();
-        repo.fast_forward_to(&base, &release).unwrap();
+        repo.fast_forward_to(&base, &release, None).unwrap();
+        assert_eq!(repo.head_sha().unwrap(), release);
+        assert_eq!(repo.git(&["status", "--porcelain"]).unwrap(), "");
+    }
+
+    #[test]
+    fn fast_forward_restores_only_a_known_legacy_changelog() {
+        let root = tempfile::tempdir().unwrap();
+        let (repo, base, release) = repo_below_release_commit(root.path());
+        let path = root.path().join("CHANGELOG.md");
+        let prepared = "# Changelog\n\n\n## 1.1.0 (2026-12-03)\n\n- Example\n";
+        let tagged = "# Changelog\n\n## 1.1.0 (2026-12-04)\n\n- Example\n\n\n## 1.1.0 (2026-12-03)\n\n- Example\n";
+        repo.git(&["checkout", "--quiet", "--detach", &release])
+            .unwrap();
+        std::fs::write(&path, tagged).unwrap();
+        repo.git(&["commit", "--quiet", "--amend", "--no-edit", "-a"])
+            .unwrap();
+        let release = repo.head_sha().unwrap();
+        repo.git(&["checkout", "--quiet", "--detach", &base])
+            .unwrap();
+        std::fs::write(root.path().join("Cargo.toml"), "version = \"1.1.0\"\n").unwrap();
+        std::fs::write(&path, format!("{prepared}\nLocal note\n")).unwrap();
+        let changelog = Some(("CHANGELOG.md", "1.1.0"));
+
+        assert!(repo.fast_forward_to(&base, &release, changelog).is_err());
+        assert_eq!(repo.head_sha().unwrap(), base);
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("Local note")
+        );
+
+        std::fs::write(&path, prepared).unwrap();
+        repo.fast_forward_to(&base, &release, changelog).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), tagged);
         assert_eq!(repo.head_sha().unwrap(), release);
         assert_eq!(repo.git(&["status", "--porcelain"]).unwrap(), "");
     }
@@ -553,7 +730,7 @@ mod tests {
         let readme = root.path().join("README.md");
         std::fs::write(&readme, "Unrelated edit\n").unwrap();
         let err = repo
-            .fast_forward_to(&base, &release)
+            .fast_forward_to(&base, &release, None)
             .unwrap_err()
             .to_string();
         assert!(err.contains("local changes differ"), "{err}");
@@ -572,7 +749,7 @@ mod tests {
         std::fs::write(root.path().join("Cargo.toml"), "version = \"1.1.0\"\n").unwrap();
 
         let err = repo
-            .fast_forward_to(&base, &release)
+            .fast_forward_to(&base, &release, None)
             .unwrap_err()
             .to_string();
         assert!(err.contains("local changes differ"), "{err}");
@@ -587,7 +764,7 @@ mod tests {
         repo.git(&["checkout", "--quiet", "--detach", &release])
             .unwrap();
         let err = repo
-            .fast_forward_to(&release, &base)
+            .fast_forward_to(&release, &base, None)
             .unwrap_err()
             .to_string();
         assert!(err.contains("not ahead of HEAD"), "{err}");

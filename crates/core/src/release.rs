@@ -3,7 +3,7 @@ use serde::Serialize;
 
 use crate::changelog::{ChangelogEntry, ChangelogFormatter};
 use crate::commit::{CommitParser, ConventionalCommit, DefaultCommitClassifier};
-use crate::config::Config;
+use crate::config::{Config, PublishConfig};
 use crate::error::ReleaseError;
 use crate::git::GitRepository;
 use crate::stages::{StageContext, default_pipeline};
@@ -691,27 +691,6 @@ where
                 actual: head,
             });
         }
-        // A CI re-run sits on the commit below the release commit. Publish
-        // from the tagged tree: move the checkout up to it first.
-        if head != plan.base_sha {
-            if dry_run {
-                eprintln!(
-                    "[dry-run] Would move the checkout from {} to {}, the release commit of {}",
-                    short_sha(&head),
-                    short_sha(&plan.base_sha),
-                    plan.tag_name
-                );
-            } else {
-                self.git.fast_forward_to(&base_sha, &plan.base_sha)?;
-                eprintln!(
-                    "Moved the checkout from {} to {}, the release commit of {}",
-                    short_sha(&head),
-                    short_sha(&plan.base_sha),
-                    plan.tag_name
-                );
-                self.ensure_at_base(&plan)?;
-            }
-        }
         let version_str = plan.next_version.to_string();
         let changelog_body = self.format_changelog(&plan)?;
         let release_name = self.release_name(&plan);
@@ -746,16 +725,66 @@ where
         } else {
             crate::stages::upload::missing_from_release(&ctx)?
         };
-        let unpublished: Vec<&str> = self
-            .config
-            .packages
-            .iter()
-            .filter(|p| crate::publish::publish_needed(p, &version_str, &plan.tag_name, &env_refs))
-            .map(|p| p.path.as_str())
-            .collect();
+        let mut unpublished = Vec::new();
+        if !release_missing && assets_missing.is_empty() {
+            if head == plan.base_sha {
+                unpublished.extend(self.config.packages.iter().filter(|package| {
+                    crate::publish::publish_needed(package, &version_str, &plan.tag_name, &env_refs)
+                }));
+            } else if self.config.packages.iter().any(|package| {
+                !matches!(
+                    package.publish,
+                    None | Some(PublishConfig::Go | PublishConfig::Custom { check: None, .. })
+                )
+            }) {
+                // A publisher may read manifests or scripts to determine
+                // registry state. Probe the tagged files without moving HEAD.
+                self.git
+                    .with_detached_checkout(&plan.base_sha, &mut |directory| {
+                        unpublished.extend(self.config.packages.iter().filter(|package| {
+                            crate::publish::publish_needed_in(
+                                directory,
+                                package,
+                                &version_str,
+                                &plan.tag_name,
+                                &env_refs,
+                            )
+                        }));
+                    })?;
+            }
+        }
 
         if !release_missing && assets_missing.is_empty() && unpublished.is_empty() {
             return Ok(None);
+        }
+
+        if head != plan.base_sha {
+            if dry_run {
+                eprintln!(
+                    "[dry-run] Would move the checkout from {} to {}, the release commit of {}",
+                    short_sha(&head),
+                    short_sha(&plan.base_sha),
+                    plan.tag_name
+                );
+            } else {
+                let changelog = self
+                    .config
+                    .changelog
+                    .file
+                    .as_deref()
+                    .map(|path| (path, version_str.as_str()));
+                self.git
+                    .fast_forward_to(&base_sha, &plan.base_sha, changelog)?;
+                eprintln!(
+                    "Moved the checkout from {} to {}, the release commit of {}",
+                    short_sha(&head),
+                    short_sha(&plan.base_sha),
+                    plan.tag_name
+                );
+            }
+        }
+        if !dry_run {
+            self.ensure_at_base(&plan)?;
         }
 
         let mut outstanding: Vec<String> = Vec::new();
@@ -766,7 +795,11 @@ where
             outstanding.push(format!("{} asset(s)", assets_missing.len()));
         }
         if !unpublished.is_empty() {
-            outstanding.push(format!("publish ({})", unpublished.join(", ")));
+            let packages = unpublished
+                .iter()
+                .map(|package| package.path.as_str())
+                .collect::<Vec<_>>();
+            outstanding.push(format!("publish ({})", packages.join(", ")));
         }
         eprintln!(
             "{} is tagged at this commit but incomplete: missing {}. Resuming.",
@@ -1072,7 +1105,12 @@ mod tests {
             }))
         }
 
-        fn fast_forward_to(&self, _base_sha: &str, sha: &str) -> Result<(), ReleaseError> {
+        fn fast_forward_to(
+            &self,
+            _base_sha: &str,
+            sha: &str,
+            _changelog: Option<(&str, &str)>,
+        ) -> Result<(), ReleaseError> {
             self.fast_forwards.lock().unwrap().push(sha.to_string());
             self.set_head(sha);
             Ok(())
@@ -1533,6 +1571,44 @@ mod tests {
         assert_eq!(created.len(), 1);
         assert_eq!(created[0].0, "v0.1.0");
         assert_eq!(created[0].1, s.git.commit_sha);
+    }
+
+    #[test]
+    fn execute_keeps_the_prepared_changelog_with_a_custom_template() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("CHANGELOG.md");
+        let mut config = test_config();
+        config.changelog.file = Some(path.to_str().unwrap().into());
+        let mut s = make_strategy(vec![], vec![raw_commit("feat: example")], config);
+        s.formatter = DefaultChangelogFormatter::new(
+            Some("First custom entry".into()),
+            default_changelog_groups(),
+        );
+        let plan = s.plan().unwrap();
+        s.prepare(&plan, false).unwrap();
+        let prepared = std::fs::read(&path).unwrap();
+
+        // Prepare and release can render different entries for the same
+        // version if the template uses the date or repository URL.
+        s.formatter = DefaultChangelogFormatter::new(
+            Some("Different custom entry".into()),
+            default_changelog_groups(),
+        );
+        s.execute(&plan, false).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), prepared);
+    }
+
+    #[test]
+    fn execute_keeps_a_legacy_prepared_changelog() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("CHANGELOG.md");
+        let prepared = "# Changelog\n\n## 0.1.0 (2025-01-01)\n\n### Features\n\n- Example\n";
+        std::fs::write(&path, prepared).unwrap();
+        let mut config = test_config();
+        config.changelog.file = Some(path.to_str().unwrap().into());
+        let s = make_strategy(vec![], vec![raw_commit("feat: example")], config);
+        s.execute(&s.plan().unwrap(), false).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), prepared);
     }
 
     #[test]
@@ -2428,7 +2504,7 @@ mod tests {
             "test \"$(cat version)\" = 1.1.0 && touch marker",
             true,
         );
-        let s = TrunkReleaseStrategy {
+        let mut s = TrunkReleaseStrategy {
             git,
             vcs: FakeVcs::new(),
             parser: TypedCommitParser::default(),
@@ -2436,7 +2512,7 @@ mod tests {
             config,
             prerelease_id: None,
             draft: false,
-            base_ref: Some(base),
+            base_ref: Some(base.clone()),
         };
         s.vcs
             .create_release(tag, tag, "notes", false, false)
@@ -2445,6 +2521,18 @@ mod tests {
         assert!(matches!(s.plan(), Err(ReleaseError::NoCommits { .. })));
         assert_eq!(s.resume(false).unwrap().unwrap().base_sha, release);
         assert!(root.path().join("marker").exists());
+
+        // In the original checkout this check fails, but it succeeds in
+        // the tagged tree. A complete release must leave HEAD untouched.
+        git_command(&["checkout", "--quiet", "--detach", &base]);
+        s.config.packages[0].publish = Some(crate::config::PublishConfig::Custom {
+            command: "exit 1".into(),
+            check: Some("test \"$(cat version)\" = 1.1.0 && test -f marker".into()),
+            cwd: Some(".".into()),
+        });
+        assert!(s.resume(false).unwrap().is_none());
+        assert_eq!(s.git.head_sha().unwrap(), base);
+        assert_eq!(std::fs::read_to_string(manifest).unwrap(), "1.0.0\n");
     }
 
     /// The commit under the tag must be sr's release commit: a tag on any

@@ -109,18 +109,22 @@ impl Stage for Bump {
             } else {
                 String::new()
             };
-            let new_content = if existing.is_empty() {
-                format!("# Changelog\n\n{}\n", ctx.changelog_body)
-            } else {
-                match existing.find("\n\n") {
-                    Some(pos) => {
-                        let (header, rest) = existing.split_at(pos);
-                        format!("{header}\n\n{}\n{rest}", ctx.changelog_body)
-                    }
-                    None => format!("{existing}\n\n{}\n", ctx.changelog_body),
-                }
-            };
-            fs::write(path, new_content).map_err(|e| ReleaseError::Changelog(e.to_string()))?;
+            let (header, rest) = existing.split_at(existing.find("\n\n").unwrap_or(existing.len()));
+            let top = rest.trim_start().lines().next().unwrap_or_default();
+            let marker = format!("<!-- sr:release {} -->", ctx.version_str);
+            let default_heading = format!("## {} (", ctx.version_str);
+            // Keep the exact bytes shipped by prepare, including for a
+            // custom template or a date change between jobs. Also recognize
+            // the built-in heading in artifacts produced before the marker.
+            if top != marker && !top.starts_with(&default_heading) {
+                let header = if header.is_empty() {
+                    "# Changelog"
+                } else {
+                    header
+                };
+                let new_content = format!("{header}\n\n{marker}\n{}\n{rest}", ctx.changelog_body);
+                fs::write(path, new_content).map_err(|e| ReleaseError::Changelog(e.to_string()))?;
+            }
         }
 
         // Changelog file is staged first so tests and diffs see a stable order.
