@@ -1,5 +1,22 @@
 # Changelog
 
+<!-- sr:release 9.0.7 -->
+## 9.0.7 (2026-12-04)
+
+### Bug Fixes
+
+- **release**: resume a release from the commit below its release commit (#48) ([7aa27c8](https://github.com/urmzd/sr/commit/7aa27c85a0e52a7602ecd8b861d84d1b9c1f4ef5))
+
+### Misc
+
+- **release**: pin actions and keep caches out of the publishing job (#47) ([a10ff66](https://github.com/urmzd/sr/commit/a10ff667ece096aef17f002adc24036d4d8eb649))
+- **examples**: publish with trusted publishing, not stored registry tokens (#46) ([de9334c](https://github.com/urmzd/sr/commit/de9334c7cea9bd770a6a64edc8a48562b3c37f81))
+- **showcase**: legible hero and dark-mode card image (#45) ([4dc64f2](https://github.com/urmzd/sr/commit/4dc64f235d47a4e277d5e8837aae42d16a46b2b0))
+- **showcase**: replace sr commit demo with sr plan (#44) ([ba6b8d5](https://github.com/urmzd/sr/commit/ba6b8d54cdc978bac622e688424e063c066bd434))
+
+[Full Changelog](https://github.com/urmzd/sr/compare/v9.0.6...v9.0.7)
+
+
 ## 9.0.6 (2026-11-22)
 
 ### Bug Fixes
