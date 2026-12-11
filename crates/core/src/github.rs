@@ -15,7 +15,19 @@ struct ReleaseResponse {
     html_url: String,
     upload_url: String,
     #[serde(default)]
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
     assets: Vec<ReleaseAsset>,
+}
+
+/// How many of the newest releases are searched for a draft.
+const DRAFT_SEARCH: usize = 100;
+
+/// The draft release for `tag` among `releases`, if there is one.
+fn draft_for_tag(releases: Vec<ReleaseResponse>, tag: &str) -> Option<ReleaseResponse> {
+    releases.into_iter().find(|r| r.draft && r.tag_name == tag)
 }
 
 #[derive(serde::Deserialize, Debug, Clone)]
@@ -52,27 +64,49 @@ impl GitHubProvider {
         ureq::Agent::new_with_config(ureq::config::Config::builder().https_only(true).build())
     }
 
-    fn get_release_by_tag(&self, tag: &str) -> Result<ReleaseResponse, ReleaseError> {
+    /// The release for `tag`, a draft included, or `None` when there is
+    /// none. `/releases/tags/{tag}` answers 404 for a draft, so a 404 is
+    /// followed by a search of the newest releases, which lists drafts to a
+    /// token that can push.
+    fn find_release(&self, tag: &str) -> Result<Option<ReleaseResponse>, ReleaseError> {
         let url = format!(
             "{}/repos/{}/{}/releases/tags/{tag}",
             self.api_url(),
             self.owner,
             self.repo
         );
-        let resp = self
-            .agent()
-            .get(&url)
+        match self.get_json::<ReleaseResponse>(&url) {
+            Ok(release) => return Ok(Some(release)),
+            Err(ureq::Error::StatusCode(404)) => {}
+            Err(e) => return Err(ReleaseError::Vcs(format!("GitHub API GET {url}: {e}"))),
+        }
+        let url = format!(
+            "{}/repos/{}/{}/releases?per_page={DRAFT_SEARCH}",
+            self.api_url(),
+            self.owner,
+            self.repo
+        );
+        let releases = self
+            .get_json::<Vec<ReleaseResponse>>(&url)
+            .map_err(|e| ReleaseError::Vcs(format!("GitHub API GET {url}: {e}")))?;
+        Ok(draft_for_tag(releases, tag))
+    }
+
+    fn get_release_by_tag(&self, tag: &str) -> Result<ReleaseResponse, ReleaseError> {
+        self.find_release(tag)?
+            .ok_or_else(|| ReleaseError::Vcs(format!("no GitHub release for tag {tag}")))
+    }
+
+    fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T, ureq::Error> {
+        self.agent()
+            .get(url)
             .header("Authorization", &format!("Bearer {}", self.token))
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
             .header("User-Agent", "sr-github")
-            .call()
-            .map_err(|e| ReleaseError::Vcs(format!("GitHub API GET {url}: {e}")))?;
-        let release: ReleaseResponse = resp
+            .call()?
             .into_body()
             .read_json()
-            .map_err(|e| ReleaseError::Vcs(format!("failed to parse release response: {e}")))?;
-        Ok(release)
     }
 }
 
@@ -246,15 +280,8 @@ impl VcsProvider for GitHubProvider {
                 .read_json()?;
             Ok(release.html_url)
         };
-        // A draft cannot be looked up by its tag, so a retry cannot see
-        // whether a lost answer had created it.
-        let existing = || {
-            if draft {
-                None
-            } else {
-                self.get_release_by_tag(tag).ok().map(|r| r.html_url)
-            }
-        };
+        // A lost answer may have created the release, a draft included.
+        let existing = || self.find_release(tag).ok().flatten().map(|r| r.html_url);
         let wait = |attempt: u32| std::thread::sleep(std::time::Duration::from_secs(1 << attempt));
         send_with_retries(&format!("GitHub API POST {url}"), send, existing, wait)
             .map_err(|e| ReleaseError::Vcs(format!("GitHub API POST {url}: {e}")))
@@ -265,25 +292,7 @@ impl VcsProvider for GitHubProvider {
     }
 
     fn release_exists(&self, tag: &str) -> Result<bool, ReleaseError> {
-        let url = format!(
-            "{}/repos/{}/{}/releases/tags/{tag}",
-            self.api_url(),
-            self.owner,
-            self.repo
-        );
-        match self
-            .agent()
-            .get(&url)
-            .header("Authorization", &format!("Bearer {}", self.token))
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .header("User-Agent", "sr-github")
-            .call()
-        {
-            Ok(_) => Ok(true),
-            Err(ureq::Error::StatusCode(404)) => Ok(false),
-            Err(e) => Err(ReleaseError::Vcs(format!("GitHub API GET {url}: {e}"))),
-        }
+        Ok(self.find_release(tag)?.is_some())
     }
 
     fn repo_url(&self) -> Option<String> {
@@ -416,19 +425,16 @@ impl VcsProvider for GitHubProvider {
     }
 
     fn list_assets(&self, tag: &str) -> Result<Vec<String>, ReleaseError> {
-        match self.get_release_by_tag(tag) {
-            Ok(release) => Ok(release.assets.into_iter().map(|a| a.name).collect()),
-            // No release yet — no assets.
-            Err(ReleaseError::Vcs(msg)) if msg.contains("404") => Ok(Vec::new()),
-            Err(e) => Err(e),
-        }
+        // No release yet: no assets.
+        Ok(self
+            .find_release(tag)?
+            .map(|release| release.assets.into_iter().map(|a| a.name).collect())
+            .unwrap_or_default())
     }
 
     fn fetch_asset(&self, tag: &str, name: &str) -> Result<Option<Vec<u8>>, ReleaseError> {
-        let release = match self.get_release_by_tag(tag) {
-            Ok(r) => r,
-            Err(ReleaseError::Vcs(msg)) if msg.contains("404") => return Ok(None),
-            Err(e) => return Err(e),
+        let Some(release) = self.find_release(tag)? else {
+            return Ok(None);
         };
         let asset = match release.assets.into_iter().find(|a| a.name == name) {
             Some(a) => a,
@@ -452,7 +458,6 @@ impl VcsProvider for GitHubProvider {
     }
 }
 
-/// Map file extension to MIME type for GitHub asset uploads.
 /// How many times a request that creates something is sent at most.
 const CREATE_ATTEMPTS: u32 = 3;
 
@@ -471,9 +476,9 @@ fn is_transient(e: &ureq::Error) -> bool {
 
 /// Calls `send` until it succeeds, fails with an error that is not
 /// transient, or has been called `CREATE_ATTEMPTS` times. GitHub can act on
-/// a request and still answer 500, so before each new attempt it waits and
-/// asks `existing` whether the thing is there now; when it is, that is the
-/// result and nothing is sent again.
+/// a request and still answer 500, so after each transient failure it waits
+/// and asks `existing` whether the thing is there now; when it is, that is
+/// the result and nothing is sent again.
 fn send_with_retries<T>(
     what: &str,
     mut send: impl FnMut() -> Result<T, ureq::Error>,
@@ -485,21 +490,20 @@ fn send_with_retries<T>(
         match send() {
             Ok(v) => return Ok(v),
             Err(e) if attempt < CREATE_ATTEMPTS && is_transient(&e) => {
-                eprintln!(
-                    "{what}: {e}; trying again (attempt {}/{CREATE_ATTEMPTS})",
-                    attempt + 1
-                );
                 wait(attempt);
                 if let Some(v) = existing() {
+                    eprintln!("{what}: {e}, but it had taken effect");
                     return Ok(v);
                 }
                 attempt += 1;
+                eprintln!("{what}: {e}; trying again (attempt {attempt}/{CREATE_ATTEMPTS})");
             }
             Err(e) => return Err(e),
         }
     }
 }
 
+/// Map file extension to MIME type for GitHub asset uploads.
 fn mime_from_extension(filename: &str) -> &'static str {
     match filename.rsplit('.').next().unwrap_or("") {
         "gz" | "tgz" => "application/gzip",
@@ -525,6 +529,46 @@ fn mime_from_extension(filename: &str) -> &'static str {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    fn listed(tag: &str, draft: bool) -> ReleaseResponse {
+        ReleaseResponse {
+            id: 1,
+            html_url: format!("https://github.com/o/r/releases/{tag}"),
+            upload_url: String::new(),
+            tag_name: tag.into(),
+            draft,
+            assets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn finds_a_draft_by_its_tag() {
+        let releases = vec![
+            listed("v2.0.0", false),
+            listed("v1.1.0", true),
+            listed("v1.0.0", false),
+        ];
+        assert_eq!(
+            draft_for_tag(releases, "v1.1.0").unwrap().tag_name,
+            "v1.1.0"
+        );
+    }
+
+    #[test]
+    fn a_published_release_is_not_taken_for_a_draft() {
+        // The tag lookup already missed it, so a published match here would
+        // be a different release.
+        let releases = vec![listed("v1.0.0", false)];
+        assert!(draft_for_tag(releases, "v1.0.0").is_none());
+        assert!(draft_for_tag(vec![listed("v1.1.0", true)], "v1.2.0").is_none());
+    }
+
+    #[test]
+    fn a_listed_release_parses() {
+        let json = r#"[{"id":7,"html_url":"h","upload_url":"u{?name,label}","tag_name":"v1.0.0","draft":true,"assets":[]}]"#;
+        let releases: Vec<ReleaseResponse> = serde_json::from_str(json).unwrap();
+        assert!(draft_for_tag(releases, "v1.0.0").is_some());
+    }
 
     #[test]
     fn retries_a_server_error_and_succeeds() {

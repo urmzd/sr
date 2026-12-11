@@ -15,15 +15,6 @@ impl Stage for VerifyRelease {
             eprintln!("[dry-run] Would verify release: {}", ctx.plan.tag_name);
             return Ok(());
         }
-        // GitHub cannot look a draft up by its tag, so the check below
-        // would always warn. Whoever publishes the draft completes it.
-        if ctx.draft {
-            eprintln!(
-                "Created {} as a draft; publish it to complete the release",
-                ctx.plan.tag_name
-            );
-            return Ok(());
-        }
 
         if let Err(e) = ctx.vcs.verify_release(&ctx.plan.tag_name) {
             eprintln!("warning: post-release verification failed: {e}");

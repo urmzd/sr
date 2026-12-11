@@ -716,15 +716,10 @@ where
         };
 
         // Read actual state. Only definite evidence starts a resume, so a
-        // complete release stays a no-op. A draft release is invisible to
-        // the tag lookup: its presence and assets cannot be observed, so it
-        // is left alone rather than risk a duplicate.
-        let release_missing = !self.draft && !self.vcs.release_exists(&plan.tag_name)?;
-        let assets_missing = if self.draft {
-            Vec::new()
-        } else {
-            crate::stages::upload::missing_from_release(&ctx)?
-        };
+        // complete release stays a no-op. The lookup finds a draft by its
+        // tag too, so a draft release resumes the same way.
+        let release_missing = !self.vcs.release_exists(&plan.tag_name)?;
+        let assets_missing = crate::stages::upload::missing_from_release(&ctx)?;
         let mut unpublished = Vec::new();
         if !release_missing && assets_missing.is_empty() {
             if head == plan.base_sha {
@@ -2691,14 +2686,24 @@ mod tests {
         assert!(!s.vcs.release_exists("v1.3.0").unwrap());
     }
 
-    /// Draft releases cannot be looked up by tag, so their state is unknown
-    /// and resuming would create a duplicate draft on every run.
+    /// A draft is found by its tag (github.rs), so a tag whose draft was
+    /// never created gets one, and an existing draft is left alone.
     #[test]
-    fn resume_leaves_draft_releases_alone() {
+    fn resume_creates_a_missing_draft_release() {
         let mut s = tagged_strategy(test_config());
         s.draft = true;
+        assert!(s.resume(false).unwrap().is_some());
+        assert_eq!(s.vcs.releases.lock().unwrap().len(), 1);
         assert!(s.resume(false).unwrap().is_none());
-        assert!(s.vcs.releases.lock().unwrap().is_empty());
+        assert_eq!(s.vcs.releases.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn resume_leaves_an_existing_draft_release_alone() {
+        let mut s = with_release(tagged_strategy(test_config()), "v1.3.0");
+        s.draft = true;
+        assert!(s.resume(false).unwrap().is_none());
+        assert_eq!(s.vcs.releases.lock().unwrap().len(), 1);
     }
 
     #[test]
