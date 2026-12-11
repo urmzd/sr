@@ -233,22 +233,31 @@ impl VcsProvider for GitHubProvider {
             "draft": draft,
         });
 
-        let resp = self
-            .agent()
-            .post(&url)
-            .header("Authorization", &format!("Bearer {}", self.token))
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .header("User-Agent", "sr-github")
-            .send_json(&payload)
-            .map_err(|e| ReleaseError::Vcs(format!("GitHub API POST {url}: {e}")))?;
-
-        let release: ReleaseResponse = resp
-            .into_body()
-            .read_json()
-            .map_err(|e| ReleaseError::Vcs(format!("failed to parse release response: {e}")))?;
-
-        Ok(release.html_url)
+        let send = || -> Result<String, ureq::Error> {
+            let release: ReleaseResponse = self
+                .agent()
+                .post(&url)
+                .header("Authorization", &format!("Bearer {}", self.token))
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .header("User-Agent", "sr-github")
+                .send_json(&payload)?
+                .into_body()
+                .read_json()?;
+            Ok(release.html_url)
+        };
+        // A draft cannot be looked up by its tag, so a retry cannot see
+        // whether a lost answer had created it.
+        let existing = || {
+            if draft {
+                None
+            } else {
+                self.get_release_by_tag(tag).ok().map(|r| r.html_url)
+            }
+        };
+        let wait = |attempt: u32| std::thread::sleep(std::time::Duration::from_secs(1 << attempt));
+        send_with_retries(&format!("GitHub API POST {url}"), send, existing, wait)
+            .map_err(|e| ReleaseError::Vcs(format!("GitHub API POST {url}: {e}")))
     }
 
     fn compare_url(&self, base: &str, head: &str) -> Result<String, ReleaseError> {
@@ -444,6 +453,53 @@ impl VcsProvider for GitHubProvider {
 }
 
 /// Map file extension to MIME type for GitHub asset uploads.
+/// How many times a request that creates something is sent at most.
+const CREATE_ATTEMPTS: u32 = 3;
+
+/// Whether a failed request may succeed when sent again: GitHub answered
+/// with a server error (5xx), or the connection failed, stalled or timed out.
+fn is_transient(e: &ureq::Error) -> bool {
+    matches!(
+        e,
+        ureq::Error::StatusCode(500..=599)
+            | ureq::Error::Io(_)
+            | ureq::Error::Timeout(_)
+            | ureq::Error::ConnectionFailed
+            | ureq::Error::BodyStalled
+    )
+}
+
+/// Calls `send` until it succeeds, fails with an error that is not
+/// transient, or has been called `CREATE_ATTEMPTS` times. GitHub can act on
+/// a request and still answer 500, so before each new attempt it waits and
+/// asks `existing` whether the thing is there now; when it is, that is the
+/// result and nothing is sent again.
+fn send_with_retries<T>(
+    what: &str,
+    mut send: impl FnMut() -> Result<T, ureq::Error>,
+    mut existing: impl FnMut() -> Option<T>,
+    mut wait: impl FnMut(u32),
+) -> Result<T, ureq::Error> {
+    let mut attempt = 1;
+    loop {
+        match send() {
+            Ok(v) => return Ok(v),
+            Err(e) if attempt < CREATE_ATTEMPTS && is_transient(&e) => {
+                eprintln!(
+                    "{what}: {e}; trying again (attempt {}/{CREATE_ATTEMPTS})",
+                    attempt + 1
+                );
+                wait(attempt);
+                if let Some(v) = existing() {
+                    return Ok(v);
+                }
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn mime_from_extension(filename: &str) -> &'static str {
     match filename.rsplit('.').next().unwrap_or("") {
         "gz" | "tgz" => "application/gzip",
@@ -468,6 +524,82 @@ fn mime_from_extension(filename: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn retries_a_server_error_and_succeeds() {
+        let calls = Cell::new(0);
+        let waits = Cell::new(0);
+        let got = send_with_retries(
+            "test",
+            || {
+                calls.set(calls.get() + 1);
+                if calls.get() == 1 {
+                    Err(ureq::Error::StatusCode(500))
+                } else {
+                    Ok("created")
+                }
+            },
+            || None,
+            |_| waits.set(waits.get() + 1),
+        );
+        assert_eq!(got.unwrap(), "created");
+        assert_eq!((calls.get(), waits.get()), (2, 1));
+    }
+
+    #[test]
+    fn a_lost_answer_finds_what_was_created() {
+        let calls = Cell::new(0);
+        let got = send_with_retries(
+            "test",
+            || {
+                calls.set(calls.get() + 1);
+                Err::<&str, _>(ureq::Error::StatusCode(502))
+            },
+            || Some("already there"),
+            |_| {},
+        );
+        assert_eq!(got.unwrap(), "already there");
+        assert_eq!(calls.get(), 1, "sent again although the release exists");
+    }
+
+    #[test]
+    fn a_client_error_is_not_retried() {
+        let calls = Cell::new(0);
+        let got = send_with_retries(
+            "test",
+            || {
+                calls.set(calls.get() + 1);
+                Err::<(), _>(ureq::Error::StatusCode(422))
+            },
+            || None,
+            |_| panic!("waited after a client error"),
+        );
+        assert!(matches!(got, Err(ureq::Error::StatusCode(422))));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn gives_up_after_the_last_attempt() {
+        let calls = Cell::new(0);
+        let waits = Cell::new(Vec::new());
+        let got = send_with_retries(
+            "test",
+            || {
+                calls.set(calls.get() + 1);
+                Err::<(), _>(ureq::Error::ConnectionFailed)
+            },
+            || None,
+            |attempt| {
+                let mut w = waits.take();
+                w.push(attempt);
+                waits.set(w);
+            },
+        );
+        assert!(matches!(got, Err(ureq::Error::ConnectionFailed)));
+        assert_eq!(calls.get(), CREATE_ATTEMPTS);
+        assert_eq!(waits.take(), vec![1, 2]);
+    }
 
     fn github_com_provider() -> GitHubProvider {
         GitHubProvider::new(
