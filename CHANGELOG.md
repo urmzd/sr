@@ -1,5 +1,15 @@
 # Changelog
 
+<!-- sr:release 9.0.8 -->
+## 9.0.8 (2026-12-12)
+
+### Bug Fixes
+
+- **github**: retry creating a release, and find drafts by tag (#49) ([4e141e8](https://github.com/urmzd/sr/commit/4e141e8a8ca6d5d50c1db64faec7344c2cb071e4))
+
+[Full Changelog](https://github.com/urmzd/sr/compare/v9.0.7...v9.0.8)
+
+
 <!-- sr:release 9.0.7 -->
 ## 9.0.7 (2026-12-04)
 
