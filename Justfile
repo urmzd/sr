@@ -35,7 +35,7 @@ publish:
     cargo publish -p sr --dry-run
 
 record:
-    teasr showme
+    anyshot showme
 
 check: check-fmt lint test
 
