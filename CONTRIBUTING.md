@@ -12,7 +12,7 @@
 ```bash
 git clone https://github.com/urmzd/sr.git
 cd sr
-just init    # Install clippy + rustfmt
+rustup component add clippy rustfmt
 just check   # Run all checks (format, lint, test)
 ```
 
@@ -21,42 +21,12 @@ just check   # Run all checks (format, lint, test)
 | Task | Command |
 |------|---------|
 | Build workspace | `just build` |
-| Run CLI | `just run plan` |
+| Run CLI | `cargo run -p sr-cli -- plan` |
 | Run tests | `just test` |
 | Run clippy | `just lint` |
 | Format code | `just fmt` |
 | All checks | `just check` |
-| Release build | `just install` |
-
-## Git Hooks
-
-This project uses a `commit-msg` hook to enforce Conventional Commits at commit time.
-
-### Automatic hook management
-
-Hooks are auto-synced from `sr.yaml` whenever you run `sr init`, `sr release`, or `sr commit`.
-New contributors get hooks automatically via `just init`.
-
-### pre-commit framework
-
-If you use the [pre-commit](https://pre-commit.com/) framework, add to your `.pre-commit-config.yaml`:
-
-```yaml
-repos:
-  - repo: https://github.com/urmzd/sr
-    rev: v2.2.0
-    hooks:
-      - id: conventional-commit-msg
-```
-
-### How it works
-
-The hook reads `types` and `commit_pattern` from `sr.yaml`. If the config file is missing it falls back to the built-in defaults.
-
-- **Allowed types** are derived from the `types` list — only types defined there are accepted.
-- **Pattern** is derived from `commit_pattern` (a regex with named groups `type`, `scope`, `breaking`, `description`).
-
-Merge commits (`Merge ...`) and rebase-generated commits (`fixup!`, `squash!`, `amend!`) are always allowed through.
+| Install the CLI | `just install` |
 
 ## Commit Messages
 
@@ -75,9 +45,10 @@ This project uses [Conventional Commits](https://www.conventionalcommits.org/).
 | `feat` | minor |
 | `fix` | patch |
 | `perf` | patch |
+| `refactor` | patch |
 | Breaking (`!`) | major |
 
-Other types (`chore`, `docs`, `ci`, `refactor`, `test`, `build`, `style`, `revert`) do not trigger a release unless configured in `types`.
+Other types (`chore`, `docs`, `ci`, `test`, `build`, `style`, `revert`) do not trigger a release under [the current `commit.types` configuration](sr.yaml).
 
 ## Pull Request Process
 
@@ -90,11 +61,8 @@ Other types (`chore`, `docs`, `ci`, `refactor`, `test`, `build`, `style`, `rever
 
 ```
 crates/
-  sr-core/     Pure domain logic — traits, config, versioning, changelog
-  sr-git/      Git implementation (native git CLI)
-  sr-github/   GitHub VCS provider (REST API via ureq)
-  sr-ai/       AI backends (Claude, Copilot, Gemini), caching, AI-powered commands
-  sr-cli/      CLI binary (clap) — wires everything together
+  core/        sr-core library for planning, versioning, Git, GitHub and publishing
+  cli/         sr-cli package providing the sr binary
 action.yml     GitHub Action composite wrapper (repo root)
 ```
 
@@ -103,7 +71,7 @@ action.yml     GitHub Action composite wrapper (repo root)
 | Trait | Purpose |
 |-------|---------|
 | `GitRepository` | Tag discovery, commit listing, tag creation, push |
-| `VcsProvider` | Remote release creation (GitHub, GitLab, etc.) |
+| `VcsProvider` | Remote release creation (GitHub) |
 | `CommitParser` | Raw commit to conventional commit |
 | `CommitClassifier` | Single source of truth for type → bump level / changelog section |
 | `ChangelogFormatter` | Render changelog entries to text |
