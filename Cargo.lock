@@ -900,6 +900,7 @@ dependencies = [
  "serde_norway",
  "sha2",
  "sr-core",
+ "tempfile",
  "ureq",
 ]
 

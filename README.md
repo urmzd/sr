@@ -483,6 +483,7 @@ When `changelog.file` is set:
 
 - If the file doesn't exist, it's created with a `# Changelog` heading
 - If it exists, new entries are inserted after the first heading (prepended, not appended)
+- If an earlier release could not push its commit because the branch had moved on, its entry is restored from its tag, below the new one
 - Each entry has the format: `## <version> (<date>)`
 - Sections appear in the order defined in `changelog.groups`
 - Commits link to their full SHA on GitHub when the repo URL is available
@@ -887,7 +888,7 @@ If the failure came after the tag was pushed, run it from the tagged commit (re-
 
 ### What if the branch moves while a release is running?
 
-Nothing changes about what gets released. `sr plan` resolves the base commit once (HEAD, or `--base-ref`) and locks the release to it: the commit walk is bounded by that SHA, the tag targets exactly that commit (plus the `chore(release)` commit built on it), and the branch push carries only that SHA. With queued CI runs on a busy trunk, each run releases its own commit. If the remote branch has already advanced, the branch push is skipped with a warning and the release completes; the release commit stays reachable through the tag.
+Nothing changes about what gets released. `sr plan` resolves the base commit once (HEAD, or `--base-ref`) and locks the release to it: the commit walk is bounded by that SHA, the tag targets exactly that commit (plus the `chore(release)` commit built on it), and the branch push carries only that SHA. With queued CI runs on a busy trunk, each run releases its own commit. If the remote branch has already advanced, the branch push is skipped with a warning and the release completes; the release commit stays reachable through the tag. The next release copies the skipped changelog entry from that tag, so `changelog.file` on the branch still lists every release.
 
 If the *local checkout* moves between plan and execute (something rewrote HEAD under sr, or `--base-ref` doesn't match the checkout), sr refuses with a `base ref moved` error: bumping files on a tree that isn't the planned commit would corrupt the release.
 

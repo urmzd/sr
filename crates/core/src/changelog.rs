@@ -38,6 +38,49 @@ pub struct RenderedGroup {
     pub commits: Vec<ConventionalCommit>,
 }
 
+const RELEASE_MARKER_PREFIX: &str = "<!-- sr:release ";
+
+/// The line written above each release's entry in the changelog file.
+pub fn release_marker(version: &str) -> String {
+    format!("{RELEASE_MARKER_PREFIX}{version} -->")
+}
+
+/// Whether `line` opens the entry for `version`: the marker, or the built-in
+/// heading in files written before the marker existed.
+pub fn opens_release(line: &str, version: &str) -> bool {
+    line == release_marker(version) || line.starts_with(&format!("## {version} ("))
+}
+
+/// Split a changelog file into its header and everything after it.
+pub fn split_header(changelog: &str) -> (&str, &str) {
+    changelog.split_at(changelog.find("\n\n").unwrap_or(changelog.len()))
+}
+
+/// The entry for `version` that its release commit added to the changelog,
+/// without the marker. `released` is the file in the release commit and
+/// `base` the file in that commit's parent.
+///
+/// Comparing the two finds the entry whatever template rendered it. Returns
+/// `None` when the commit did more than insert entries at the top.
+pub fn added_entry(released: &str, base: &str, version: &str) -> Option<String> {
+    let added = split_header(released)
+        .1
+        .strip_suffix(split_header(base).1)?
+        .trim();
+    if !opens_release(added.lines().next()?, version) {
+        return None;
+    }
+    let entry = added
+        .strip_prefix(&release_marker(version))
+        .unwrap_or(added)
+        .trim_start();
+    // The same commit may also have restored older entries below its own.
+    let end = entry
+        .find(&format!("\n{RELEASE_MARKER_PREFIX}"))
+        .unwrap_or(entry.len());
+    Some(entry[..end].trim_end().to_string())
+}
+
 /// Formats changelog entries into a string representation.
 pub trait ChangelogFormatter: Send + Sync {
     fn format(&self, entries: &[ChangelogEntry]) -> Result<String, ReleaseError>;
@@ -257,6 +300,51 @@ mod tests {
         DefaultChangelogFormatter::new(None, default_changelog_groups())
             .format(entries)
             .unwrap()
+    }
+
+    #[test]
+    fn added_entry_reads_only_the_release_that_was_committed() {
+        let base = "# Changelog\n\n<!-- sr:release 1.0.0 -->\n## 1.0.0 (2025-01-01)\n\n- one\n";
+        let own = "<!-- sr:release 1.2.0 -->\n## 1.2.0 (2025-01-03)\n\n- three\n";
+        let restored = "\n\n<!-- sr:release 1.1.0 -->\n## 1.1.0 (2025-01-02)\n\n- two\n";
+        let rest = split_header(base).1;
+
+        let released = format!("# Changelog\n\n{own}{restored}{rest}");
+        assert_eq!(
+            added_entry(&released, base, "1.2.0").as_deref(),
+            Some("## 1.2.0 (2025-01-03)\n\n- three")
+        );
+        // Not the release this commit was made for.
+        assert_eq!(added_entry(&released, base, "1.1.0"), None);
+        // The first release creates the file.
+        let first = format!("# Changelog\n\n{own}");
+        assert_eq!(
+            added_entry(&first, "", "1.2.0").as_deref(),
+            Some("## 1.2.0 (2025-01-03)\n\n- three")
+        );
+        // A commit that also rewrote older entries is not a plain insert.
+        let rewritten = released.replace("- one", "- edited");
+        assert_eq!(added_entry(&rewritten, base, "1.2.0"), None);
+    }
+
+    /// Custom templates need not use the built-in heading, so only the marker
+    /// identifies their entries.
+    #[test]
+    fn added_entry_supports_custom_templates_and_entries_without_a_marker() {
+        let base = "# Changelog\n\nRelease 1.0.0\n- one\n";
+        let rest = split_header(base).1;
+        let custom =
+            format!("# Changelog\n\n<!-- sr:release 1.1.0 -->\nRelease 1.1.0\n- two\n{rest}");
+        assert_eq!(
+            added_entry(&custom, base, "1.1.0").as_deref(),
+            Some("Release 1.1.0\n- two")
+        );
+        let unmarked = format!("# Changelog\n\n## 1.1.0 (2025-01-02)\n\n- two\n{rest}");
+        assert_eq!(
+            added_entry(&unmarked, base, "1.1.0").as_deref(),
+            Some("## 1.1.0 (2025-01-02)\n\n- two")
+        );
+        assert_eq!(added_entry(base, base, "1.1.0"), None);
     }
 
     #[test]

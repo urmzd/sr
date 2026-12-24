@@ -444,6 +444,57 @@ impl GitRepository for NativeGitRepository {
         Ok(parse_commit_log(&output))
     }
 
+    fn unlanded_releases(
+        &self,
+        prefix: &str,
+        base_sha: &str,
+    ) -> Result<Vec<TagInfo>, ReleaseError> {
+        let pattern = format!("{prefix}*");
+        let versions = |filter: &str| -> Result<Vec<(String, Version)>, ReleaseError> {
+            let output = self.git(&["tag", filter, base_sha, "--list", &pattern])?;
+            Ok(output
+                .lines()
+                .filter_map(|name| {
+                    let name = name.trim();
+                    let version = Version::parse(name.strip_prefix(prefix)?).ok()?;
+                    Some((name.to_string(), version))
+                })
+                .collect())
+        };
+        let newest_landed = versions("--merged")?.into_iter().map(|(_, v)| v).max();
+        let mut releases = Vec::new();
+        for (name, version) in versions("--no-merged")? {
+            if newest_landed
+                .as_ref()
+                .is_some_and(|landed| version <= *landed)
+            {
+                continue;
+            }
+            let sha = self.git(&["rev-list", "-1", &name])?;
+            // A tag on another line of development was not released from
+            // this branch, so its base commit is not in this history.
+            let parent = format!("{sha}^");
+            if self
+                .git(&["merge-base", "--is-ancestor", &parent, base_sha])
+                .is_ok()
+            {
+                releases.push(TagInfo { name, version, sha });
+            }
+        }
+        releases.sort_by(|a, b| b.version.cmp(&a.version));
+        Ok(releases)
+    }
+
+    fn read_file_at(&self, rev: &str, path: &str) -> Result<Option<String>, ReleaseError> {
+        let object = format!("{rev}:./{path}");
+        if self.git(&["cat-file", "-e", &object]).is_err() {
+            return Ok(None);
+        }
+        // `--filters` applies the same line-ending conversion as a checkout.
+        let bytes = self.git_bytes(&["cat-file", "--filters", &object])?;
+        Ok(Some(String::from_utf8(bytes).map_err(anyhow::Error::from)?))
+    }
+
     fn tag_date(&self, tag_name: &str) -> Result<String, ReleaseError> {
         let date = self.git(&["log", "-1", "--format=%cd", "--date=short", tag_name])?;
         Ok(date)
@@ -621,6 +672,64 @@ mod tests {
         repo.push_tag("v0.1.0").unwrap();
         assert!(repo.remote_tag_exists("v0.1.0").unwrap());
         assert!(!repo.remote_tag_exists("v0.1.1").unwrap());
+    }
+
+    /// Only releases cut from this branch, newer than the newest one that
+    /// landed on it, count as unlanded.
+    #[test]
+    fn unlanded_releases_ignores_landed_older_and_foreign_tags() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "--quiet"])
+                .arg(root.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let repo = NativeGitRepository::open(root.path())
+            .unwrap()
+            .with_identity(Some("Test".into()), Some("test@example.invalid".into()));
+        repo.git(&["config", "commit.gpgsign", "false"]).unwrap();
+        let commit = |message: &str| {
+            std::fs::write(root.path().join("CHANGELOG.md"), message).unwrap();
+            repo.git(&["add", "CHANGELOG.md"]).unwrap();
+            repo.git(&["commit", "--quiet", "-m", message]).unwrap();
+            repo.head_sha().unwrap()
+        };
+        // Tag a release commit on `base` that the branch never receives.
+        let release_off_branch = |version: &str, base: &str| {
+            repo.git(&["checkout", "--quiet", "--detach", base])
+                .unwrap();
+            let sha = commit(version);
+            repo.create_tag(version, version, false, &sha).unwrap();
+            sha
+        };
+
+        let first = commit("feat: first");
+        release_off_branch("v1.0.0", &first);
+        repo.git(&["checkout", "--quiet", "--detach", &first])
+            .unwrap();
+        let landed = commit("v1.1.0");
+        repo.create_tag("v1.1.0", "v1.1.0", false, &landed).unwrap();
+        repo.force_create_tag("v1", &landed).unwrap();
+        let second = commit("fix: second");
+        let side = commit("feat: side branch");
+        let missed_old = release_off_branch("v1.1.1", &second);
+        release_off_branch("v3.0.0", &side);
+        repo.git(&["checkout", "--quiet", "--detach", &second])
+            .unwrap();
+        let third = commit("fix: third");
+        let missed_new = release_off_branch("v1.1.2", &third);
+
+        let found = repo.unlanded_releases("v", &third).unwrap();
+        let found: Vec<_> = found.iter().map(|t| (t.name.as_str(), &t.sha)).collect();
+        assert_eq!(found, [("v1.1.2", &missed_new), ("v1.1.1", &missed_old)]);
+
+        let read = |rev: &str, path: &str| repo.read_file_at(rev, path).unwrap();
+        assert_eq!(read(&missed_new, "CHANGELOG.md").unwrap(), "v1.1.2");
+        assert_eq!(read(&missed_new, "./CHANGELOG.md").unwrap(), "v1.1.2");
+        assert_eq!(read(&missed_new, "missing.md"), None);
     }
 
     /// A repo with `base` and, on top of it, a release commit that bumps

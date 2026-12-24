@@ -12,7 +12,7 @@ use crate::git::PushOutcome;
 /// forward rejection (the remote branch advanced past the base, e.g. queued
 /// releases on a busy trunk) is a warning, not a failure: the release stays
 /// locked to its commit, which remains reachable through the tag pushed by
-/// the next stage.
+/// the next stage. The next release restores its changelog entry from there.
 pub struct PushCommit;
 
 impl Stage for PushCommit {
@@ -36,7 +36,8 @@ impl Stage for PushCommit {
         if ctx.git.push(&ctx.release_sha)? == PushOutcome::Rejected {
             eprintln!(
                 "warning: branch advanced past {}; skipping branch push — \
-                 the release commit remains reachable via tag {}",
+                 the release commit remains reachable via tag {}, and the \
+                 next release restores its changelog entry",
                 &ctx.plan.base_sha[..ctx.plan.base_sha.len().min(12)],
                 ctx.plan.tag_name
             );
