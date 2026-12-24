@@ -93,6 +93,29 @@ pub trait GitRepository: Send + Sync {
     /// If `from` is None, returns all commits reachable from `to`.
     fn commits_between(&self, from: Option<&str>, to: &str) -> Result<Vec<Commit>, ReleaseError>;
 
+    /// Releases that shipped from commits in `base_sha`'s history but whose
+    /// release commit never landed there, newest first.
+    ///
+    /// [`GitRepository::push`] leaves a release commit reachable only through
+    /// its tag when the branch has already moved on. Only releases newer than
+    /// the newest one that did land are listed, so older gaps, and entries a
+    /// maintainer removed on purpose, stay as they are. Default returns none
+    /// for test fakes.
+    fn unlanded_releases(
+        &self,
+        _prefix: &str,
+        _base_sha: &str,
+    ) -> Result<Vec<TagInfo>, ReleaseError> {
+        Ok(Vec::new())
+    }
+
+    /// Read `path` (relative to the repository directory) as it was at `rev`.
+    /// `None` when it does not exist there. Default returns `None` for test
+    /// fakes.
+    fn read_file_at(&self, _rev: &str, _path: &str) -> Result<Option<String>, ReleaseError> {
+        Ok(None)
+    }
+
     /// Get the date (YYYY-MM-DD) of the commit a tag points to.
     fn tag_date(&self, tag_name: &str) -> Result<String, ReleaseError>;
 
