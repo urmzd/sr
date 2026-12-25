@@ -1,5 +1,20 @@
 # Changelog
 
+<!-- sr:release 9.0.9 -->
+## 9.0.9 (2026-12-25)
+
+### Bug Fixes
+
+- **release**: restore changelog entries whose commit never reached the branch (#53) ([99e42a4](https://github.com/urmzd/sr/commit/99e42a4e5c848e1bb83a21525b943e9c12f79831))
+
+### Misc
+
+- update crate guides for the current release workflow (#51) ([c84ffdc](https://github.com/urmzd/sr/commit/c84ffdc6f04029b49360ae2498f1e098f88ad23d))
+- use anyshot, the new tool names (#50) ([8507dc5](https://github.com/urmzd/sr/commit/8507dc5f7250973c3836566e6d045d35be457cfb))
+
+[Full Changelog](https://github.com/urmzd/sr/compare/v9.0.8...v9.0.9)
+
+
 <!-- sr:release 9.0.8 -->
 ## 9.0.8 (2026-12-12)
 
