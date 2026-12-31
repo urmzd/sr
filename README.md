@@ -187,23 +187,44 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: prepared-manifests
-          path: "**/Cargo.toml CHANGELOG.md"
+          path: |
+            Cargo.toml
+            Cargo.lock
+            CHANGELOG.md
+            crates/**/Cargo.toml
 
   build:
     needs: prepare
     strategy:
       matrix:
-        target: [x86_64-linux, aarch64-linux, x86_64-darwin, aarch64-darwin]
-    runs-on: ubuntu-latest
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: aarch64-apple-darwin
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: prepared-manifests
           path: .
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - run: cargo build --release --target ${{ matrix.target }}
       # Binary now has the correct version baked in from the bumped Cargo.toml.
+      - run: |
+          mkdir -p release-assets
+          cp "target/${{ matrix.target }}/release/my-cli" "release-assets/my-cli-${{ matrix.target }}"
       - uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.target }}
+          path: release-assets/my-cli-${{ matrix.target }}
 
   release:
     needs: [prepare, build]
@@ -212,7 +233,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          name: prepared-manifests
           path: .
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          pattern: binary-*
+          merge-multiple: true
       - uses: urmzd/sr@v9
 ```
 
@@ -288,9 +315,9 @@ Verify the downloaded binary with a SHA256 checksum, and pin the action to a ful
 
 | Output | Description |
 |--------|-------------|
-| `version` | The released version (empty if no release) |
+| `version` | The planned or released version, set in every mode |
 | `previous-version` | The previous version before this release (empty if first release) |
-| `tag` | The git tag created for this release (empty if no release) |
+| `tag` | The git tag name, set in every mode |
 | `bump` | The bump level applied (`major`/`minor`/`patch`, empty if no release) |
 | `floating-tag` | The floating major tag (e.g. `v3`, empty if disabled or no release) |
 | `commit-count` | Number of commits included in this release |
@@ -403,7 +430,8 @@ All three verbs emit the same flat JSON to stdout on success:
   "tag": "v1.2.3",
   "bump": "patch",
   "floating_tag": "v1",
-  "commit_count": 4
+  "commit_count": 4,
+  "base_sha": "<full commit SHA>"
 }
 ```
 
@@ -755,8 +783,13 @@ changelog:
     - name: performance
       content:
         - perf
+    - name: refactoring
+      content:
+        - refactor
     - name: misc
       content:
+        - docs
+        - revert
         - chore
         - ci
         - test
@@ -825,7 +858,7 @@ Exit code 2 means **no releasable commits** were found since the last tag. Not a
 
 ### Changelog is not generated
 
-Set `changelog.file` in `sr.yaml`. Changelog generation is opt-in:
+sr writes `CHANGELOG.md` by default. To use another path, set `changelog.file` in `sr.yaml`:
 
 ```yaml
 changelog:

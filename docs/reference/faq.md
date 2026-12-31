@@ -30,7 +30,7 @@ Exit code 2 means **no releasable commits** were found since the last tag. Not a
 
 ### Changelog is not generated
 
-Set `changelog.file` in `sr.yaml`. Changelog generation is opt-in:
+sr writes `CHANGELOG.md` by default. To use another path, set `changelog.file` in `sr.yaml`:
 
 ```yaml
 changelog:

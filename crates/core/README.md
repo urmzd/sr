@@ -24,7 +24,7 @@ Release planning and publishing for the [sr CLI](https://github.com/urmzd/sr).
 
 | Type | Description |
 |------|-------------|
-| `ReleaseConfig` | Full configuration (branches, tag prefix, version files, etc.) |
+| `Config` | Full configuration (tag prefix, channels, packages, etc.) |
 | `ReleasePlan` | The computed next release (current version, next version, bump level, commits) |
 | `ConventionalCommit` | A parsed conventional commit (type, scope, description, breaking flag) |
 | `BumpLevel` | `Patch`, `Minor`, or `Major` |

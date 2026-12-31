@@ -420,6 +420,32 @@
 [Full Changelog](https://github.com/urmzd/sr/compare/v3.4.0...v4.0.0)
 
 
+## 3.4.0 (2026-04-11)
+
+### Features
+
+- **core**: add fixed versioning mode for monorepo packages ([900bf55](https://github.com/urmzd/sr/commit/900bf55cb57426b9675228e1676c476b45296399))
+- **release**: implement lifecycle hook execution ([67edaf3](https://github.com/urmzd/sr/commit/67edaf38987dee1bc8714d36583603f35ffcb3be))
+- **config**: add lifecycle hooks for release pipeline ([30cdda6](https://github.com/urmzd/sr/commit/30cdda6bb503ce87a50d1f77b645e06788a6f464))
+- **commit**: add fallback pattern matching for non-conventional commits ([670eafc](https://github.com/urmzd/sr/commit/670eafcc50854c6f3cf67a49b79b6b7c3520b6ca))
+
+### Documentation
+
+- update release documentation for lifecycle hooks and defaults ([4ee638d](https://github.com/urmzd/sr/commit/4ee638d6d3224e08afc7f9dab55ee4d95d2ecbb8))
+- **showcase**: update commit demo assets ([e2f1e3a](https://github.com/urmzd/sr/commit/e2f1e3a71be6dfa4fef67bc068b0383b318a1fd3))
+
+### Refactoring
+
+- **cli**: use ConfiguredCommitParser for flexible parsing ([09a1323](https://github.com/urmzd/sr/commit/09a13230d448de50bf719b353e3026498e722066))
+
+### Miscellaneous
+
+- fix cargo fmt formatting in config.rs ([36ec001](https://github.com/urmzd/sr/commit/36ec0019bc00bd89127b61612cfc5fea8dfb2939))
+- bump version to 3.3.7 ([f6f9afb](https://github.com/urmzd/sr/commit/f6f9afb5fa1759466d530cf2452fdfa3c6c53093))
+
+[Full Changelog](https://github.com/urmzd/sr/compare/v3.3.7...v3.4.0)
+
+
 ## 3.3.7 (2026-04-09)
 
 ### Bug Fixes
@@ -787,6 +813,19 @@
 - fix cargo fmt formatting in sr-github ([116d22b](https://github.com/urmzd/sr/commit/116d22be426c91dc1e0e0a25db9c7be251be928b))
 
 [Full Changelog](https://github.com/urmzd/sr/compare/v2.4.8...v3.0.0)
+
+
+## 2.4.8 (2026-03-30)
+
+### Bug Fixes
+
+- **github**: increase body size limit for floating tag asset sync ([40644d2](https://github.com/urmzd/sr/commit/40644d265a6a5ffd5f507b309995c8ee2842bbdd))
+
+### Refactoring
+
+- **core**: improve release strategy design for maintainability ([48049c1](https://github.com/urmzd/sr/commit/48049c1da7bd9e58719ea7cc37e2e36fe6e29315))
+
+[Full Changelog](https://github.com/urmzd/sr/compare/v2.4.7...v2.4.8)
 
 
 ## 2.4.7 (2026-03-30)
