@@ -34,8 +34,10 @@ publish:
     cargo publish -p sr-core --dry-run
     cargo publish -p sr --dry-run
 
+# Record the README demo from the current build. Needs anyshot 0.26 or later.
 record:
-    anyshot showme
+    cargo build --release -p sr-cli
+    anyshot run
 
 check: check-fmt lint test
 

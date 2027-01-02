@@ -28,7 +28,10 @@
   <a href="LICENSE"><img src="https://img.shields.io/github/license/urmzd/sr" alt="License"></a>
 </p>
 
-<p align="center"><img src="showcase/sr-plan.gif" alt="Terminal demo of sr plan previewing the next release: a new tag, version file bump, GitHub release and cargo publishes" width="80%"></p>
+<p align="center">
+  <img src="showcase/sr-plan.gif" alt="git log lists a fix, a docs change and a feature since v1.2.0. sr plan then shows the release they make: version 1.3.0, its tag, the Cargo.toml change and the GitHub release" width="80%">
+</p>
+<p align="center"><em>Three commits in, one release planned. Recorded with sr 9.0.9 on a sample project.</em></p>
 
 ## Quick Start
 
