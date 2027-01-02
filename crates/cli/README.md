@@ -43,7 +43,7 @@ Run `sr completions bash` for shell completions, `sr migrate` for the migration 
 
 ## Configuration
 
-`sr` reads `sr.yaml` from the repository root. See the [root README](https://github.com/urmzd/sr#configuration) for full configuration documentation.
+`sr` reads `sr.yaml` from the repository root. See the [configuration reference](https://github.com/urmzd/sr/blob/main/docs/reference/configuration.md) for every field.
 
 ## Prerequisites
 

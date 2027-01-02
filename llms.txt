@@ -4,7 +4,11 @@
 
 ## Docs
 
-- [README](https://github.com/urmzd/sr/blob/main/README.md): Installation, three-verb workflow, configuration reference, publishers
+- [README](https://github.com/urmzd/sr/blob/main/README.md): What sr does, install, first release
+- [Configuration](https://github.com/urmzd/sr/blob/main/docs/reference/configuration.md): Every `sr.yaml` field, publishers, version files, environment variables
+- [Commands](https://github.com/urmzd/sr/blob/main/docs/reference/cli.md): Flags, JSON output, exit codes, release order, recovery
+- [GitHub Action](https://github.com/urmzd/sr/blob/main/docs/reference/github-action.md): Workflows, inputs, outputs
+- [FAQ](https://github.com/urmzd/sr/blob/main/docs/reference/faq.md): Merge strategies, lock files, monorepos
 - [examples/](https://github.com/urmzd/sr/tree/main/examples): Complete `sr.yaml` per ecosystem (cargo, npm, pnpm, uv, docker, multi-language, custom)
 - [examples/ci/](https://github.com/urmzd/sr/tree/main/examples/ci): GitHub Actions workflows showing single-job and multi-platform matrix shapes
 - [AGENTS.md](https://github.com/urmzd/sr/blob/main/AGENTS.md): Architecture and development guide
